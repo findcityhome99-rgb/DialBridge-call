@@ -1,0 +1,166 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "DialBridge workspace owner profile and room preferences.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "roomLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "rateLimitPerMinute": {
+          "type": "number",
+          "description": "Per-IP rate limit between 10 and 300."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "displayName", "roomLabel", "rateLimitPerMinute", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Owner-only PII record storing verified email address.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "email", "updatedAt"]
+    },
+    "CallLogItem": {
+      "title": "CallLogItem",
+      "description": "Owner-scoped DialBridge call log entry.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "number": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 20
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "direction": {
+          "type": "string",
+          "enum": ["outgoing", "incoming"]
+        },
+        "simSlot": {
+          "type": "number"
+        },
+        "source": {
+          "type": "string",
+          "enum": ["dialer", "queue", "api", "ai-agent"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["answered", "completed", "missed", "rejected", "failed", "dnd-skipped"]
+        },
+        "durationSec": {
+          "type": "number"
+        },
+        "dtmfKey": {
+          "type": "string",
+          "maxLength": 2
+        },
+        "dtmfAction": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "aiIntent": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "transcriptSummary": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "number", "name", "direction", "simSlot", "source", "status", "durationSec", "createdAt"]
+    },
+    "DndEntry": {
+      "title": "DndEntry",
+      "description": "Owner-scoped Do Not Disturb phone suppression entry.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "number": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 20
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "number", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "UserProfile" },
+      "description": "Workspace profile for an authenticated DialBridge user."
+    },
+    "/users/{userId}/private/info": {
+      "schema": { "$ref": "UserPrivateInfo" },
+      "description": "Strictly owner-only PII document storing the user email."
+    },
+    "/users/{userId}/callLogs/{callId}": {
+      "schema": { "$ref": "CallLogItem" },
+      "description": "Call history entries belonging strictly to userId."
+    },
+    "/users/{userId}/dndNumbers/{entryId}": {
+      "schema": { "$ref": "DndEntry" },
+      "description": "Suppressed DND phone numbers belonging strictly to userId."
+    }
+  }
+}

@@ -1,0 +1,205 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'findcityhome99@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.ownerId is string &&
+        data.ownerId == userId &&
+        data.ownerId.size() <= 128 &&
+        data.displayName is string &&
+        data.displayName.size() >= 1 &&
+        data.displayName.size() <= 80 &&
+        data.roomLabel is string &&
+        data.roomLabel.size() >= 1 &&
+        data.roomLabel.size() <= 60 &&
+        data.rateLimitPerMinute is number &&
+        data.rateLimitPerMinute >= 10 &&
+        data.rateLimitPerMinute <= 300 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.ownerId is string &&
+        data.ownerId == userId &&
+        data.ownerId.size() <= 128 &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 160 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCallLogItem(data, userId) {
+      return data.ownerId is string &&
+        data.ownerId == userId &&
+        data.ownerId.size() <= 128 &&
+        data.number is string &&
+        data.number.size() >= 7 &&
+        data.number.size() <= 20 &&
+        data.name is string &&
+        data.name.size() >= 1 &&
+        data.name.size() <= 60 &&
+        data.direction in ['outgoing', 'incoming'] &&
+        (data.simSlot == 1 || data.simSlot == 2) &&
+        data.source in ['dialer', 'queue', 'api', 'ai-agent'] &&
+        data.status in ['answered', 'completed', 'missed', 'rejected', 'failed', 'dnd-skipped'] &&
+        data.durationSec is number &&
+        data.durationSec >= 0 &&
+        data.durationSec <= 86400 &&
+        data.createdAt is timestamp &&
+        (!('dtmfKey' in data) || (data.dtmfKey is string && data.dtmfKey.size() <= 2)) &&
+        (!('dtmfAction' in data) || (data.dtmfAction is string && data.dtmfAction.size() <= 100)) &&
+        (!('aiIntent' in data) || (data.aiIntent is string && data.aiIntent.size() <= 80)) &&
+        (!('transcriptSummary' in data) || (data.transcriptSummary is string && data.transcriptSummary.size() <= 300));
+    }
+
+    function isValidDndEntry(data, userId) {
+      return data.ownerId is string &&
+        data.ownerId == userId &&
+        data.ownerId.size() <= 128 &&
+        data.number is string &&
+        data.number.size() >= 7 &&
+        data.number.size() <= 20 &&
+        data.createdAt is timestamp;
+    }
+
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && isOwner(adminUid);
+      allow list, create, update, delete: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        incoming().keys().hasAll(['ownerId', 'displayName', 'roomLabel', 'rateLimitPerMinute', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['ownerId', 'displayName', 'roomLabel', 'rateLimitPerMinute', 'createdAt', 'updatedAt']) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), existing().ownerId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (isAdmin() || (
+          isOwner(userId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'roomLabel', 'rateLimitPerMinute', 'updatedAt'])
+        ));
+
+      allow delete: if isValidId(userId) && isAdmin();
+
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && docId == 'info' && (isOwner(userId) || isAdmin());
+        allow list: if false;
+
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(docId) &&
+          docId == 'info' &&
+          isOwner(userId) &&
+          exists(/databases/$(database)/documents/users/$(userId)) &&
+          incoming().keys().hasAll(['ownerId', 'email', 'updatedAt']) &&
+          incoming().keys().hasOnly(['ownerId', 'email', 'updatedAt']) &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().email == request.auth.token.email &&
+          incoming().updatedAt == request.time;
+
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(docId) &&
+          docId == 'info' &&
+          isValidUserPrivateInfo(incoming(), existing().ownerId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().updatedAt == request.time &&
+          (isAdmin() || (
+            isOwner(userId) &&
+            incoming().email == request.auth.token.email &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt'])
+          ));
+
+        allow delete: if isValidId(userId) && isValidId(docId) && isAdmin();
+      }
+
+      match /callLogs/{callId} {
+        allow get: if isValidId(userId) && isValidId(callId) && (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && (
+          resource.data.ownerId == request.auth.uid || isAdmin()
+        );
+
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(callId) &&
+          isOwner(userId) &&
+          exists(/databases/$(database)/documents/users/$(userId)) &&
+          incoming().keys().hasAll(['ownerId', 'number', 'name', 'direction', 'simSlot', 'source', 'status', 'durationSec', 'createdAt']) &&
+          incoming().keys().hasOnly(['ownerId', 'number', 'name', 'direction', 'simSlot', 'source', 'status', 'durationSec', 'dtmfKey', 'dtmfAction', 'aiIntent', 'transcriptSummary', 'createdAt']) &&
+          isValidCallLogItem(incoming(), userId) &&
+          incoming().createdAt == request.time;
+
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(callId) && (isOwner(userId) || isAdmin());
+      }
+
+      match /dndNumbers/{entryId} {
+        allow get: if isValidId(userId) && isValidId(entryId) && (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && (
+          resource.data.ownerId == request.auth.uid || isAdmin()
+        );
+
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(entryId) &&
+          isOwner(userId) &&
+          exists(/databases/$(database)/documents/users/$(userId)) &&
+          incoming().keys().hasAll(['ownerId', 'number', 'createdAt']) &&
+          incoming().keys().hasOnly(['ownerId', 'number', 'createdAt']) &&
+          isValidDndEntry(incoming(), userId) &&
+          incoming().createdAt == request.time;
+
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(entryId) && (isOwner(userId) || isAdmin());
+      }
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Dilbridge",
+  "description": "Private, hand-matched introductions, guided conversation salons, and reflective prompt decks across London, Toronto, Mumbai, and Singapore.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
