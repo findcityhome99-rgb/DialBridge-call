@@ -3,7 +3,7 @@ package com.dialbridge.companion
 import android.content.Context
 
 object BridgeConfig {
-    const val DEFAULT_SERVER_URL = "https://ais-pre-yrhplz6i7d3rnwolf2pjmn-1047984745197.asia-southeast1.run.app"
+    const val DEFAULT_SERVER_URL = "https://dialbridge.ai.studio"
     const val DEFAULT_ROOM_ID = "rm_dialbridge"
     const val DEFAULT_PAIRING_CODE = "000000"
 

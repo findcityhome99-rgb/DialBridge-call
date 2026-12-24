@@ -4,7 +4,7 @@ Ready-to-build Kotlin Android Studio project pre-configured for your DialBridge 
 
 - **Room ID:** `rm_dialbridge`
 - **Pairing Code:** `000000`
-- **Default Server URL:** `https://ais-pre-yrhplz6i7d3rnwolf2pjmn-1047984745197.asia-southeast1.run.app`
+- **Default Server URL:** `https://dialbridge.ai.studio`
 
 ## Option 1: Build a Real APK in the Cloud (No Android Studio Required)
 1. Upload this extracted folder to a new private GitHub repository.

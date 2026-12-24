@@ -25,7 +25,7 @@ function sanitizeServerUrl(raw: string): string {
   } catch {
     // Fall back to empty placeholder
   }
-  return 'https://your-dialbridge-url.run.app';
+  return 'https://dialbridge.ai.studio';
 }
 
 export function buildAndroidCompanionFiles(options: {

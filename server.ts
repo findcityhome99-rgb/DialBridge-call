@@ -559,6 +559,11 @@ const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '1mb' }));
 
+// Lightweight health check for Cloud Run & uptime monitoring
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, service: 'dialbridge' });
+});
+
 // ---------- External REST API (/api/v1/*, room API-key authenticated) ----------
 
 app.post('/api/v1/calls', requireApiKey, rateLimitV1, (req: AuthenticatedRequest, res) => {
@@ -1260,7 +1265,8 @@ app.get('/api/apk/files', requireFirebaseAuth, (req: AuthenticatedRequest, res) 
   const room = req.room!;
   const proto = (req.header('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
   const host = (req.header('x-forwarded-host') || req.header('host') || 'localhost:3000').split(',')[0].trim();
-  const serverUrl = process.env.APP_URL || `${proto}://${host}`;
+  const rawAppUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  const serverUrl = rawAppUrl || `${proto}://${host}`;
   const files = buildAndroidCompanionFiles({
     serverUrl,
     roomId: room.roomId,
@@ -1273,7 +1279,8 @@ app.get('/api/apk/project.zip', requireFirebaseAuth, (req: AuthenticatedRequest,
   const room = req.room!;
   const proto = (req.header('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
   const host = (req.header('x-forwarded-host') || req.header('host') || 'localhost:3000').split(',')[0].trim();
-  const serverUrl = process.env.APP_URL || `${proto}://${host}`;
+  const rawAppUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  const serverUrl = rawAppUrl || `${proto}://${host}`;
   const files = buildAndroidCompanionFiles({
     serverUrl,
     roomId: room.roomId,
@@ -1304,7 +1311,11 @@ async function startServer() {
     const distDir = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distDir)) {
       app.use(express.static(distDir));
-      app.get('*', (_req, res) => {
+      app.get('*', (req, res) => {
+        if (req.path.startsWith('/assets/') || req.path.startsWith('/src/assets/')) {
+          res.status(404).end();
+          return;
+        }
         res.sendFile(path.join(distDir, 'index.html'));
       });
     }

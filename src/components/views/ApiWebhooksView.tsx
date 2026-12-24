@@ -29,7 +29,7 @@ export function ApiWebhooksView({
   onTestWebhook,
 }: ApiWebhooksViewProps) {
   const origin =
-    typeof window !== 'undefined' ? window.location.origin : 'https://dialbridge.app';
+    typeof window !== 'undefined' ? window.location.origin : 'https://dialbridge.ai.studio';
 
   // Held in React state memory only (never localStorage)
   const [freshRawKey, setFreshRawKey] = useState<string | null>(null);
