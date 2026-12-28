@@ -7,16 +7,23 @@ import {
   RefreshCw,
   Send,
   ShieldCheck,
+  Smartphone,
   Trash2,
 } from 'lucide-react';
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
-import type { WaOtpApp, WaOtpOverview, WaOtpStyle } from '../../types/dialbridge';
+import type {
+  WaOtpApp,
+  WaOtpOverview,
+  WaOtpStyle,
+  WaProvider,
+  WaSenderSummary,
+} from '../../types/dialbridge';
 
 interface WhatsAppOtpViewProps {
   authFetch: (input: string, init?: RequestInit) => Promise<Response>;
 }
 
-type SubTab = 'apps' | 'test' | 'logs' | 'docs';
+type SubTab = 'senders' | 'apps' | 'test' | 'logs' | 'docs';
 type CodeLang = 'curl' | 'js' | 'node' | 'python';
 
 function renderInlineFormatting(text: string, keyPrefix: string): ReactNode[] {
@@ -129,8 +136,16 @@ export function WhatsAppOtpView({ authFetch }: WhatsAppOtpViewProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [tab, setTab] = useState<SubTab>('apps');
+  const [tab, setTab] = useState<SubTab>('senders');
   const [selectedAppId, setSelectedAppId] = useState<string>('');
+
+  // Dual provider & Baileys 8-digit pairing state
+  const [switchingProvider, setSwitchingProvider] = useState(false);
+  const [pairLabel, setPairLabel] = useState('Primary WhatsApp');
+  const [pairPhone, setPairPhone] = useState('');
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const [activePairingCode, setActivePairingCode] = useState<string | null>(null);
+  const [activePairingPhone, setActivePairingPhone] = useState('');
 
   // Create app state
   const [creating, setCreating] = useState(false);
@@ -188,6 +203,136 @@ export function WhatsAppOtpView({ authFetch }: WhatsAppOtpViewProps) {
   useEffect(() => {
     void fetchOverview();
   }, [fetchOverview]);
+
+  // Poll sender status automatically while pairing or connecting
+  useEffect(() => {
+    const hasPending = overview?.senders.some(
+      (s) => s.status === 'pairing' || s.status === 'connecting',
+    );
+    if (!hasPending) return;
+    const timer = window.setInterval(() => {
+      void (async () => {
+        try {
+          const res = await authFetch('/api/wa-otp/senders');
+          if (!res.ok) return;
+          const data = (await res.json()) as { senders?: WaSenderSummary[] };
+          if (data.senders) {
+            setOverview((prev) => (prev ? { ...prev, senders: data.senders! } : prev));
+            const justConnected = data.senders.find(
+              (s) => s.status === 'connected' && s.phone === activePairingPhone.replace(/\D/g, ''),
+            );
+            if (justConnected && activePairingCode) {
+              setActivePairingCode(null);
+              setNotice(`WhatsApp +${justConnected.phone} connected via 8-digit pairing.`);
+            }
+          }
+        } catch {
+          // Ignore transient poll errors
+        }
+      })();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [activePairingCode, activePairingPhone, authFetch, overview?.senders]);
+
+  const handleSwitchProvider = async (nextProvider: WaProvider) => {
+    setSwitchingProvider(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await authFetch('/api/wa-otp/provider', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: nextProvider }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not switch provider.');
+      setOverview((prev) => (prev ? { ...prev, provider: data.provider as WaProvider } : prev));
+      setNotice(
+        nextProvider === 'baileys'
+          ? 'Switched to Baileys (linked WhatsApp sender).'
+          : nextProvider === 'meta'
+            ? 'Switched to Official Meta Cloud API.'
+            : 'Switched to Sandbox Simulator mode.',
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to switch provider.');
+    } finally {
+      setSwitchingProvider(false);
+    }
+  };
+
+  const handleStartPairing = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pairPhone.trim()) return;
+    setPairingBusy(true);
+    setError('');
+    setNotice('');
+    setActivePairingCode(null);
+    try {
+      const res = await authFetch('/api/wa-otp/senders/pair', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: pairLabel.trim() || 'Primary WhatsApp',
+          phone: pairPhone.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not generate 8-digit pairing code.');
+      setActivePairingCode(data.pairingCode || null);
+      setActivePairingPhone(pairPhone.trim());
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              provider: 'baileys',
+              senders: (data.senders as WaSenderSummary[]) ?? prev.senders,
+            }
+          : prev,
+      );
+      setNotice('8-digit pairing code generated. Enter it in WhatsApp → Linked Devices.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Pairing request failed.');
+    } finally {
+      setPairingBusy(false);
+    }
+  };
+
+  const handleReconnectSender = async (senderId: string) => {
+    setError('');
+    setNotice('');
+    try {
+      const res = await authFetch(`/api/wa-otp/senders/${encodeURIComponent(senderId)}/reconnect`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not reconnect sender.');
+      if (data.senders) {
+        setOverview((prev) => (prev ? { ...prev, senders: data.senders as WaSenderSummary[] } : prev));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Reconnect failed.');
+    }
+  };
+
+  const handleRemoveSender = async (senderId: string) => {
+    setError('');
+    setNotice('');
+    try {
+      const res = await authFetch(`/api/wa-otp/senders/${encodeURIComponent(senderId)}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not unlink sender.');
+      setActivePairingCode(null);
+      if (data.senders) {
+        setOverview((prev) => (prev ? { ...prev, senders: data.senders as WaSenderSummary[] } : prev));
+      }
+      setNotice('WhatsApp sender disconnected and unlinked.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unlink failed.');
+    }
+  };
 
   const selectedApp: WaOtpApp | null = useMemo(
     () => overview?.apps.find((a) => a.id === selectedAppId) ?? overview?.apps[0] ?? null,
@@ -511,14 +656,18 @@ print(verify.json())`,
             />
             <h2 className="text-sm font-semibold text-[#0f172a]">
               {overview?.provider === 'meta'
-                ? `Meta WhatsApp Cloud API Connected (${overview.templateName})`
-                : 'Sandbox Mode Active — Safe OTP Testing'}
+                ? `Official Meta Cloud API Active (${overview.templateName})`
+                : overview?.provider === 'baileys'
+                  ? `Baileys Linked WhatsApp Active (${overview.senders.filter((s) => s.status === 'connected').length} connected)`
+                  : 'Sandbox Mode Active — Safe OTP Testing'}
             </h2>
           </div>
           <p className="text-xs text-[#64748b] max-w-2xl">
             {overview?.provider === 'meta'
               ? `Live WhatsApp OTPs deliver through Meta Cloud API (${overview.templateLang}) with ${overview.settings.cooldownSeconds}s cooldown and ${overview.settings.maxAttempts} max verification attempts.`
-              : 'OTPs are simulated safely inside this workspace. To send live WhatsApp messages, add WHATSAPP_PROVIDER=meta, WHATSAPP_PHONE_NUMBER_ID, and WHATSAPP_ACCESS_TOKEN in Settings → Secrets.'}
+              : overview?.provider === 'baileys'
+                ? 'OTPs deliver directly from your linked WhatsApp number(s) using 8-digit pairing auth with automatic queue pacing.'
+                : 'OTPs are simulated safely inside this workspace. Link a WhatsApp sender with an 8-digit code or switch to Meta Cloud API.'}
           </p>
         </div>
 
@@ -561,6 +710,10 @@ print(verify.json())`,
       <div className="flex flex-wrap items-center gap-2 border-b border-[#e2e8f0] pb-3">
         {(
           [
+            {
+              id: 'senders',
+              label: `Pairing & Provider (${overview?.senders.filter((s) => s.status === 'connected').length ?? 0})`,
+            },
             { id: 'apps', label: 'Apps & Templates' },
             { id: 'test', label: 'Test Console' },
             { id: 'logs', label: `Activity Logs (${overview?.logs.length ?? 0})` },
@@ -581,6 +734,238 @@ print(verify.json())`,
           </button>
         ))}
       </div>
+
+      {/* Pairing & Dual Provider */}
+      {tab === 'senders' && (
+        <div className="space-y-6">
+          {/* Dual Provider Switcher */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {(
+              [
+                {
+                  id: 'baileys' as WaProvider,
+                  title: 'Baileys (8-Digit Pairing)',
+                  desc: 'Link your own WhatsApp number directly with an 8-digit code. No QR scan or Meta approval needed.',
+                },
+                {
+                  id: 'meta' as WaProvider,
+                  title: 'Official Meta Cloud API',
+                  desc: overview?.metaConfigured
+                    ? `Configured via Settings → Secrets (${overview.templateName}). Best for production delivery.`
+                    : 'Set WHATSAPP_PHONE_NUMBER_ID & WHATSAPP_ACCESS_TOKEN in Settings → Secrets to enable.',
+                },
+                {
+                  id: 'sandbox' as WaProvider,
+                  title: 'Sandbox Simulator',
+                  desc: 'Test templates, API keys, cooldowns, and OTP verification locally without sending real messages.',
+                },
+              ]
+            ).map((option) => {
+              const isSelected = overview?.provider === option.id;
+              const disabledMeta = option.id === 'meta' && !overview?.metaConfigured;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  disabled={switchingProvider || disabledMeta}
+                  onClick={() => void handleSwitchProvider(option.id)}
+                  className={`text-left rounded-xl border p-4 transition-colors disabled:opacity-60 ${
+                    isSelected
+                      ? 'bg-[#182235] border-[#182235] text-white'
+                      : 'bg-white border-[#e2e8f0] hover:border-[#cbd5e1] text-[#0f172a]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-semibold">{option.title}</span>
+                    <span
+                      className={`text-[11px] font-medium ${
+                        isSelected ? 'text-emerald-300' : 'text-[#64748b]'
+                      }`}
+                    >
+                      {isSelected ? 'Active' : disabledMeta ? 'Secrets needed' : 'Select'}
+                    </span>
+                  </div>
+                  <p
+                    className={`text-xs mt-1.5 leading-relaxed ${
+                      isSelected ? 'text-slate-200' : 'text-[#64748b]'
+                    }`}
+                  >
+                    {option.desc}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            {/* 8-Digit Pairing Auth Card */}
+            <form
+              onSubmit={(e) => void handleStartPairing(e)}
+              className="lg:col-span-5 bg-white border border-[#e2e8f0] rounded-xl p-5 space-y-4"
+            >
+              <div className="flex items-center gap-2">
+                <Smartphone className="w-4 h-4 text-[#0f172a]" aria-hidden="true" />
+                <h3 className="text-sm font-semibold text-[#0f172a]">
+                  8-Digit Pairing Auth (No QR Scan)
+                </h3>
+              </div>
+              <p className="text-xs text-[#64748b] leading-relaxed">
+                Enter your WhatsApp number with country code to generate an 8-digit code and link
+                it right from your phone.
+              </p>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-medium text-[#334155]" htmlFor="wa-pair-label">
+                  Sender label
+                </label>
+                <input
+                  id="wa-pair-label"
+                  type="text"
+                  value={pairLabel}
+                  onChange={(e) => setPairLabel(e.target.value)}
+                  placeholder="Primary WhatsApp"
+                  className="w-full px-3 py-2 rounded-lg border border-[#cbd5e1] text-sm focus:outline-none focus:border-[#182235]"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-medium text-[#334155]" htmlFor="wa-pair-phone">
+                  WhatsApp phone number
+                </label>
+                <input
+                  id="wa-pair-phone"
+                  type="text"
+                  required
+                  value={pairPhone}
+                  onChange={(e) => setPairPhone(e.target.value)}
+                  placeholder="919876543210"
+                  className="w-full px-3 py-2 rounded-lg border border-[#cbd5e1] text-sm font-mono tabular-nums focus:outline-none focus:border-[#182235]"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={pairingBusy || !pairPhone.trim()}
+                className="w-full px-4 py-2.5 rounded-lg bg-[#182235] hover:bg-[#0f172a] disabled:opacity-50 text-white text-xs font-semibold whitespace-nowrap"
+              >
+                {pairingBusy ? 'Requesting 8-digit code...' : 'Generate 8-Digit Pairing Code'}
+              </button>
+
+              {activePairingCode && (
+                <div className="rounded-xl border border-[#cbd5e1] bg-[#f8fafc] p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#0f172a]">
+                      Enter this code in WhatsApp
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void copyText(activePairingCode.replace('-', ''), 'pair-code')}
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-[#0f172a] hover:underline"
+                    >
+                      {copiedId === 'pair-code' ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-[#15803d]" /> Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" /> Copy
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <div className="text-center font-mono text-3xl font-bold tracking-[0.2em] text-[#0f172a] bg-white border border-[#e2e8f0] rounded-lg py-3 tabular-nums">
+                    {activePairingCode}
+                  </div>
+                  <ol className="text-[11px] text-[#475569] space-y-1 list-decimal list-inside">
+                    <li>Open WhatsApp on your phone.</li>
+                    <li>Tap Settings → Linked Devices → Link a device.</li>
+                    <li>Choose Link with phone number instead and enter the 8-digit code.</li>
+                  </ol>
+                </div>
+              )}
+
+              <p className="text-[11px] text-[#64748b] leading-relaxed">
+                Note: On Cloud Run restarts or scale-to-zero, Baileys session files may reset and
+                need re-pairing. Use Official Meta Cloud API for permanent production delivery.
+              </p>
+            </form>
+
+            {/* Linked Senders List */}
+            <div className="lg:col-span-7 bg-white border border-[#e2e8f0] rounded-xl p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-semibold text-[#0f172a]">Linked WhatsApp Senders</h3>
+                <span className="text-xs text-[#64748b] tabular-nums">
+                  {overview?.senders.length ?? 0} / 3 slots
+                </span>
+              </div>
+
+              {overview?.senders.length ? (
+                <div className="divide-y divide-[#f1f5f9]">
+                  {overview.senders.map((sender) => (
+                    <div
+                      key={sender.id}
+                      className="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-2.5">
+                          <span className="text-sm font-semibold text-[#0f172a] truncate">
+                            {sender.label}
+                          </span>
+                          <span
+                            className={`text-xs font-semibold capitalize ${
+                              sender.status === 'connected'
+                                ? 'text-[#15803d]'
+                                : sender.status === 'pairing' || sender.status === 'connecting'
+                                  ? 'text-[#b45309]'
+                                  : 'text-[#b91c1c]'
+                            }`}
+                          >
+                            {sender.status.replaceAll('_', ' ')}
+                          </span>
+                        </div>
+                        <p className="text-xs font-mono text-[#64748b] tabular-nums">
+                          +{sender.phone} · {sender.sentCount} OTPs sent
+                          {sender.pairingCode ? ` · Code: ${sender.pairingCode}` : ''}
+                        </p>
+                        {sender.lastError && (
+                          <p className="text-[11px] text-[#b91c1c] break-words">{sender.lastError}</p>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        {sender.status !== 'connected' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleReconnectSender(sender.id)}
+                            className="px-3 py-1.5 rounded-lg border border-[#cbd5e1] text-xs font-semibold text-[#0f172a] hover:bg-[#f8fafc] whitespace-nowrap"
+                          >
+                            Reconnect
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleRemoveSender(sender.id)}
+                          className="px-3 py-1.5 rounded-lg border border-[#e2e8f0] text-xs font-semibold text-[#b91c1c] hover:bg-[#fef2f2] whitespace-nowrap"
+                        >
+                          Unlink
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="py-12 text-center space-y-1.5">
+                  <p className="text-sm font-medium text-[#0f172a]">No WhatsApp sender linked yet</p>
+                  <p className="text-xs text-[#64748b]">
+                    Use the 8-digit pairing form on the left to link your WhatsApp number without a
+                    QR scan.
+                  </p>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Apps & Templates */}
       {tab === 'apps' && (

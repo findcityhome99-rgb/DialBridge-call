@@ -10,6 +10,14 @@ import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { buildAndroidCompanionFiles } from './server/androidProject.ts';
 import { buildZipBuffer } from './server/zipBuilder.ts';
+import {
+  hasConnectedBaileysSender,
+  listBaileysSenders,
+  reconnectBaileysSender,
+  removeBaileysSender,
+  sendViaBaileysPool,
+  startBaileysPairing,
+} from './server/waBaileys.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -182,6 +190,8 @@ interface WaOtpChallenge {
   attempts: number;
 }
 
+type WaProvider = 'baileys' | 'meta' | 'sandbox';
+
 interface WaOtpLogRecord {
   id: string;
   appId: string;
@@ -189,7 +199,7 @@ interface WaOtpLogRecord {
   phone: string;
   event: 'otp_sent' | 'otp_verified' | 'otp_failed' | 'otp_expired' | 'cooldown_hit' | 'send_error';
   status: 'ok' | 'warn' | 'error';
-  provider: 'meta' | 'sandbox';
+  provider: WaProvider;
   detail: string;
   timestamp: string;
 }
@@ -209,6 +219,7 @@ interface RoomState {
   webhookConfig: WebhookConfig;
   webhookDeliveries: WebhookDelivery[];
   rateLimitPerMinute: number;
+  waOtpProvider: WaProvider;
   waOtpApps: WaOtpApp[];
   waOtpChallenges: Map<string, WaOtpChallenge>;
   waOtpCooldowns: Map<string, number>;
@@ -369,6 +380,7 @@ function createRoomForUser(ownerUid: string): RoomState {
     },
     webhookDeliveries: [],
     rateLimitPerMinute: 60,
+    waOtpProvider: getWaProviderStatus().provider,
     waOtpApps: [
       {
         id: makeId('waapp'),
@@ -422,7 +434,7 @@ const WA_FOOTNOTE_VARIATIONS = [
 ];
 
 function getWaProviderStatus(): {
-  provider: 'meta' | 'sandbox';
+  provider: WaProvider;
   metaConfigured: boolean;
   apiVersion: string;
   phoneNumberId: string;
@@ -437,7 +449,12 @@ function getWaProviderStatus(): {
   const templateLang = (process.env.WHATSAPP_TEMPLATE_LANG || 'en_US').trim();
   const metaConfigured = Boolean(phoneNumberId && accessToken);
   const requested = (process.env.WHATSAPP_PROVIDER || 'sandbox').trim().toLowerCase();
-  const provider: 'meta' | 'sandbox' = requested === 'meta' && metaConfigured ? 'meta' : 'sandbox';
+  const provider: WaProvider =
+    requested === 'meta' && metaConfigured
+      ? 'meta'
+      : requested === 'baileys'
+        ? 'baileys'
+        : 'sandbox';
   return {
     provider,
     metaConfigured,
@@ -447,6 +464,20 @@ function getWaProviderStatus(): {
     templateName,
     templateLang,
   };
+}
+
+function getEffectiveWaProvider(room: RoomState): WaProvider {
+  const cfg = getWaProviderStatus();
+  if (room.waOtpProvider === 'meta') {
+    return cfg.metaConfigured ? 'meta' : 'sandbox';
+  }
+  if (room.waOtpProvider === 'baileys') {
+    return 'baileys';
+  }
+  if (hasConnectedBaileysSender(room.ownerUid)) {
+    return 'baileys';
+  }
+  return 'sandbox';
 }
 
 function normalizeWaPhone(raw: unknown): string {
@@ -615,16 +646,33 @@ function createWaOtpKey(app: WaOtpApp, label: string): {
   };
 }
 
-async function sendWaViaMetaOrSandbox(params: {
+async function sendWaMessage(params: {
+  room: RoomState;
   to: string;
   otp: string;
-}): Promise<{ id: string | null; provider: 'meta' | 'sandbox'; senderLabel: string }> {
+  text: string;
+}): Promise<{ id: string | null; provider: WaProvider; senderLabel: string }> {
   const cfg = getWaProviderStatus();
-  if (cfg.provider === 'sandbox') {
+  const provider = getEffectiveWaProvider(params.room);
+
+  if (provider === 'sandbox') {
     return {
       id: `sbx_${crypto.randomBytes(6).toString('hex')}`,
       provider: 'sandbox',
       senderLabel: 'Sandbox Simulator',
+    };
+  }
+
+  if (provider === 'baileys') {
+    const sent = await sendViaBaileysPool({
+      ownerUid: params.room.ownerUid,
+      to: params.to,
+      text: params.text,
+    });
+    return {
+      id: sent.id,
+      provider: 'baileys',
+      senderLabel: sent.senderLabel,
     };
   }
 
@@ -683,7 +731,8 @@ async function issueAndSendWaOtp(
       ok: true;
       phone: string;
       expiresIn: number;
-      provider: 'meta' | 'sandbox';
+      provider: WaProvider;
+      senderLabel: string;
       messageId: string | null;
       previewText: string;
       sandboxOtp?: string;
@@ -696,17 +745,17 @@ async function issueAndSendWaOtp(
     return { ok: false, status: 400, error: 'Enter a valid phone number with country code (e.g. 919876543210).' };
   }
 
+  const activeProvider = getEffectiveWaProvider(room);
   const cooldownUntil = room.waOtpCooldowns.get(phone);
   if (cooldownUntil && cooldownUntil > Date.now()) {
     const retryAfter = Math.ceil((cooldownUntil - Date.now()) / 1000);
-    const cfg = getWaProviderStatus();
     addWaOtpLog(room, {
       appId: app.id,
       appName: app.name,
       phone: `+${phone}`,
       event: 'cooldown_hit',
       status: 'warn',
-      provider: cfg.provider,
+      provider: activeProvider,
       detail: `Rate cooldown active (${retryAfter}s remaining)`,
     });
     return {
@@ -721,7 +770,7 @@ async function issueAndSendWaOtp(
   const previewText = renderWaOtpMessage(app, otp);
 
   try {
-    const delivery = await sendWaViaMetaOrSandbox({ to: phone, otp });
+    const delivery = await sendWaMessage({ room, to: phone, otp, text: previewText });
     const expiresAt = Date.now() + app.ttlSeconds * 1000;
     room.waOtpChallenges.set(`${app.id}:${phone}`, {
       hash: hashWaOtp(app.id, phone, otp),
@@ -740,7 +789,9 @@ async function issueAndSendWaOtp(
       detail:
         delivery.provider === 'meta'
           ? `Sent via Meta Cloud API (${app.otpLength} digits)`
-          : `Simulated via Sandbox (${app.otpLength} digits)`,
+          : delivery.provider === 'baileys'
+            ? `Sent via ${delivery.senderLabel} (${app.otpLength} digits)`
+            : `Simulated via Sandbox (${app.otpLength} digits)`,
     });
 
     return {
@@ -748,20 +799,20 @@ async function issueAndSendWaOtp(
       phone: `+${phone}`,
       expiresIn: app.ttlSeconds,
       provider: delivery.provider,
+      senderLabel: delivery.senderLabel,
       messageId: delivery.id,
       previewText,
       ...(opts.allowSandboxEcho && delivery.provider === 'sandbox' ? { sandboxOtp: otp } : {}),
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Failed to deliver WhatsApp OTP.';
-    const cfg = getWaProviderStatus();
     addWaOtpLog(room, {
       appId: app.id,
       appName: app.name,
       phone: `+${phone}`,
       event: 'send_error',
       status: 'error',
-      provider: cfg.provider,
+      provider: activeProvider,
       detail: msg.slice(0, 140),
     });
     return { ok: false, status: 502, error: msg };
@@ -786,7 +837,7 @@ function verifyWaOtpChallenge(
 
   const key = `${app.id}:${phone}`;
   const record = room.waOtpChallenges.get(key);
-  const cfg = getWaProviderStatus();
+  const activeProvider = getEffectiveWaProvider(room);
 
   if (!record) {
     app.stats.failed += 1;
@@ -796,7 +847,7 @@ function verifyWaOtpChallenge(
       phone: `+${phone}`,
       event: 'otp_expired',
       status: 'warn',
-      provider: cfg.provider,
+      provider: activeProvider,
       detail: 'OTP not found, expired, or already used',
     });
     return { ok: false, status: 400, error: 'OTP not found, expired, or already used.' };
@@ -811,7 +862,7 @@ function verifyWaOtpChallenge(
       phone: `+${phone}`,
       event: 'otp_expired',
       status: 'warn',
-      provider: cfg.provider,
+      provider: activeProvider,
       detail: 'OTP expired before verification',
     });
     return { ok: false, status: 400, error: 'OTP expired. Request a new code.' };
@@ -835,7 +886,7 @@ function verifyWaOtpChallenge(
       phone: `+${phone}`,
       event: 'otp_failed',
       status: 'warn',
-      provider: cfg.provider,
+      provider: activeProvider,
       detail: `Invalid OTP (${attemptsLeft} attempts left)`,
     });
     return { ok: false, status: 400, error: 'Invalid OTP.', attemptsLeft };
@@ -849,7 +900,7 @@ function verifyWaOtpChallenge(
     phone: `+${phone}`,
     event: 'otp_verified',
     status: 'ok',
-    provider: cfg.provider,
+    provider: activeProvider,
     detail: 'OTP verified successfully',
   });
   return { ok: true, phone: `+${phone}` };
@@ -2436,7 +2487,7 @@ app.get('/api/wa-otp/overview', requireFirebaseAuth, (req: AuthenticatedRequest,
   const cfg = getWaProviderStatus();
   res.json({
     ok: true,
-    provider: cfg.provider,
+    provider: room.waOtpProvider,
     metaConfigured: cfg.metaConfigured,
     templateName: cfg.templateName,
     templateLang: cfg.templateLang,
@@ -2445,10 +2496,91 @@ app.get('/api/wa-otp/overview', requireFirebaseAuth, (req: AuthenticatedRequest,
       cooldownSeconds: WA_OTP_COOLDOWN_SEC,
       maxAttempts: WA_OTP_MAX_ATTEMPTS,
     },
+    senders: listBaileysSenders(room.ownerUid),
     apps: room.waOtpApps.map(serializeWaOtpApp),
     logs: room.waOtpLogs,
   });
 });
+
+app.post('/api/wa-otp/provider', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+  const room = req.room!;
+  const cfg = getWaProviderStatus();
+  const requested = String(req.body?.provider || '').trim().toLowerCase();
+  if (requested !== 'baileys' && requested !== 'meta' && requested !== 'sandbox') {
+    res.status(400).json({ error: 'Provider must be baileys, meta, or sandbox.' });
+    return;
+  }
+  if (requested === 'meta' && !cfg.metaConfigured) {
+    res.status(400).json({
+      error: 'Add WHATSAPP_PHONE_NUMBER_ID and WHATSAPP_ACCESS_TOKEN in Settings → Secrets before enabling Meta Cloud API.',
+    });
+    return;
+  }
+  room.waOtpProvider = requested;
+  res.json({ ok: true, provider: room.waOtpProvider });
+});
+
+app.get('/api/wa-otp/senders', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+  res.json({ ok: true, senders: listBaileysSenders(req.room!.ownerUid) });
+});
+
+app.post('/api/wa-otp/senders/pair', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+  const room = req.room!;
+  const { phone, label } = (req.body ?? {}) as { phone?: string; label?: string };
+  const phoneDigits = normalizeWaPhone(phone);
+  if (!phoneDigits) {
+    res.status(400).json({
+      error: 'Enter your WhatsApp phone number with country code (e.g. 919876543210).',
+    });
+    return;
+  }
+  try {
+    const result = await startBaileysPairing({
+      ownerUid: room.ownerUid,
+      label,
+      phoneDigits,
+    });
+    room.waOtpProvider = 'baileys';
+    res.json({
+      ok: true,
+      pairingCode: result.pairingCode,
+      sender: result.sender,
+      senders: listBaileysSenders(room.ownerUid),
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unable to generate 8-digit pairing code.';
+    res.status(502).json({ ok: false, error: message });
+  }
+});
+
+app.post(
+  '/api/wa-otp/senders/:senderId/reconnect',
+  requireFirebaseAuth,
+  async (req: AuthenticatedRequest, res) => {
+    const room = req.room!;
+    try {
+      const sender = await reconnectBaileysSender(room.ownerUid, req.params.senderId);
+      res.json({ ok: true, sender, senders: listBaileysSenders(room.ownerUid) });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to reconnect sender.';
+      res.status(400).json({ ok: false, error: message });
+    }
+  },
+);
+
+app.delete(
+  '/api/wa-otp/senders/:senderId',
+  requireFirebaseAuth,
+  async (req: AuthenticatedRequest, res) => {
+    const room = req.room!;
+    const removed = await removeBaileysSender(room.ownerUid, req.params.senderId);
+    if (!removed) {
+      res.status(404).json({ ok: false, error: 'WhatsApp sender not found.' });
+      return;
+    }
+    res.json({ ok: true, senders: listBaileysSenders(room.ownerUid) });
+  },
+);
 
 app.post('/api/wa-otp/apps', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
   const room = req.room!;

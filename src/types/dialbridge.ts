@@ -144,6 +144,28 @@ export interface WaOtpApp {
   };
 }
 
+export type WaProvider = 'baileys' | 'meta' | 'sandbox';
+
+export type WaSenderStatus =
+  | 'pairing'
+  | 'connecting'
+  | 'connected'
+  | 'disconnected'
+  | 'logged_out'
+  | 'error';
+
+export interface WaSenderSummary {
+  id: string;
+  label: string;
+  phone: string;
+  status: WaSenderStatus;
+  pairingCode: string | null;
+  lastError: string | null;
+  sentCount: number;
+  lastUsedAt: string | null;
+  createdAt: string;
+}
+
 export interface WaOtpLogRecord {
   id: string;
   appId: string;
@@ -151,14 +173,14 @@ export interface WaOtpLogRecord {
   phone: string;
   event: 'otp_sent' | 'otp_verified' | 'otp_failed' | 'otp_expired' | 'cooldown_hit' | 'send_error';
   status: 'ok' | 'warn' | 'error';
-  provider: 'meta' | 'sandbox';
+  provider: WaProvider;
   detail: string;
   timestamp: string;
 }
 
 export interface WaOtpOverview {
   ok: boolean;
-  provider: 'meta' | 'sandbox';
+  provider: WaProvider;
   metaConfigured: boolean;
   templateName: string;
   templateLang: string;
@@ -167,7 +189,9 @@ export interface WaOtpOverview {
     cooldownSeconds: number;
     maxAttempts: number;
   };
+  senders: WaSenderSummary[];
   apps: WaOtpApp[];
   logs: WaOtpLogRecord[];
 }
+
 
