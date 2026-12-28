@@ -1,9 +1,10 @@
-import { Plus, RotateCcw, Shield, Trash2 } from 'lucide-react';
-import { useState, type FormEvent } from 'react';
+import { CheckCircle2, KeyRound, Plus, RefreshCw, RotateCcw, Shield, Sparkles, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import type { RoomState } from '../../types/dialbridge';
 
 interface AdminViewProps {
   state: RoomState;
+  authFetch: (input: string, init?: RequestInit) => Promise<Response>;
   onSaveSettings: (payload: { roomLabel: string; rateLimitPerMinute: number }) => Promise<void>;
   onAddDnd: (number: string) => Promise<string | null>;
   onRemoveDnd: (number: string) => Promise<void>;
@@ -12,6 +13,7 @@ interface AdminViewProps {
 
 export function AdminView({
   state,
+  authFetch,
   onSaveSettings,
   onAddDnd,
   onRemoveDnd,
@@ -22,6 +24,48 @@ export function AdminView({
   const [dndInput, setDndInput] = useState('');
   const [dndError, setDndError] = useState('');
   const [savedNotice, setSavedNotice] = useState('');
+  const [geminiConfigured, setGeminiConfigured] = useState<boolean | null>(null);
+  const [geminiBusy, setGeminiBusy] = useState(false);
+  const [geminiNotice, setGeminiNotice] = useState('');
+  const [geminiError, setGeminiError] = useState('');
+
+  const checkGemini = useCallback(async () => {
+    setGeminiBusy(true);
+    try {
+      const res = await authFetch('/api/ai-agent/status');
+      const data = await res.json();
+      if (res.ok) setGeminiConfigured(Boolean(data.configured));
+    } catch {
+      // Ignore transient check errors
+    } finally {
+      setGeminiBusy(false);
+    }
+  }, [authFetch]);
+
+  useEffect(() => {
+    void checkGemini();
+  }, [checkGemini]);
+
+  const testGemini = async () => {
+    setGeminiBusy(true);
+    setGeminiNotice('');
+    setGeminiError('');
+    try {
+      const res = await authFetch('/api/ai-agent/test', { method: 'POST' });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        setGeminiConfigured(true);
+        setGeminiNotice(`Gemini connected (${data.latencyMs}ms): "${data.reply}"`);
+      } else {
+        setGeminiConfigured(Boolean(data.configured));
+        setGeminiError(data?.error || 'Unable to verify Gemini API key.');
+      }
+    } catch {
+      setGeminiError('Network error while testing Gemini connection.');
+    } finally {
+      setGeminiBusy(false);
+    }
+  };
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
@@ -42,7 +86,62 @@ export function AdminView({
   };
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start max-w-[1040px]">
+    <div className="space-y-6 max-w-[1040px]">
+      <section className="bg-white border border-[#e2e8f0] rounded-xl p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div className="flex items-start gap-3">
+          <div
+            className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+              geminiConfigured ? 'bg-[#ecfdf5] text-[#15803d]' : 'bg-[#fef3c7] text-[#b45309]'
+            }`}
+          >
+            {geminiConfigured ? <CheckCircle2 className="w-4 h-4" /> : <KeyRound className="w-4 h-4" />}
+          </div>
+          <div className="space-y-1">
+            <h2 className="text-sm font-semibold text-[#0f172a]">
+              Gemini API Key (Server Secret) —{' '}
+              {geminiConfigured === null
+                ? 'Checking...'
+                : geminiConfigured
+                  ? 'Configured'
+                  : 'Not Configured'}
+            </h2>
+            <p className="text-xs text-[#64748b] leading-relaxed">
+              Keep your Gemini key safely on the server: open{' '}
+              <strong className="text-[#0f172a]">Settings → Secrets</strong>, add{' '}
+              <code className="font-mono text-[#0f172a]">GEMINI_API_KEY</code>, then refresh or
+              re-publish.
+            </p>
+            {geminiNotice && <p className="text-xs font-medium text-[#15803d]">{geminiNotice}</p>}
+            {geminiError && (
+              <p role="alert" className="text-xs font-medium text-[#b91c1c]">
+                {geminiError}
+              </p>
+            )}
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={geminiBusy}
+            onClick={checkGemini}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f8fafc] text-xs font-medium text-[#0f172a]"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${geminiBusy ? 'animate-spin' : ''}`} />
+            Check Status
+          </button>
+          <button
+            type="button"
+            disabled={geminiBusy}
+            onClick={testGemini}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#182235] hover:bg-[#0f172a] disabled:opacity-60 text-white text-xs font-semibold"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            Test Gemini
+          </button>
+        </div>
+      </section>
+
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
       <section className="xl:col-span-6 bg-white border border-[#e2e8f0] rounded-xl p-6 space-y-5">
         <div className="flex items-center gap-2">
           <Shield className="w-4 h-4 text-[#182235]" />
@@ -154,6 +253,7 @@ export function AdminView({
           </ul>
         )}
       </section>
+      </div>
     </div>
   );
 }

@@ -138,38 +138,52 @@ export default function App() {
           setLoadError('');
         }
 
-        // Open authenticated SSE stream via fetch (keeps token out of URL)
-        const idToken = await activeUser.getIdToken();
-        const streamRes = await fetch('/api/events', {
-          headers: { Authorization: `Bearer ${idToken}` },
-          signal: streamController.signal,
-        });
-        if (!streamRes.ok || !streamRes.body) return;
-
-        const reader = streamRes.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-
+        // Keep authenticated SSE stream connected with auto-reconnect (token stays out of URL)
         while (!cancelled) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split('\n\n');
-          buffer = frames.pop() ?? '';
-          for (const frame of frames) {
-            const line = frame
-              .split('\n')
-              .find((l) => l.startsWith('data: '));
-            if (!line) continue;
-            try {
-              const nextState = JSON.parse(line.slice(6)) as RoomState;
-              if (!cancelled) {
-                setRoomState(nextState);
-                setLoadError('');
-              }
-            } catch {
-              // Ignore malformed heartbeat frames
+          try {
+            const idToken = await activeUser.getIdToken();
+            const streamRes = await fetch('/api/events', {
+              headers: { Authorization: `Bearer ${idToken}` },
+              signal: streamController.signal,
+            });
+            if (!streamRes.ok || !streamRes.body) {
+              await new Promise((r) => window.setTimeout(r, 3000));
+              continue;
             }
+
+            const reader = streamRes.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+
+            while (!cancelled) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              const frames = buffer.split('\n\n');
+              buffer = frames.pop() ?? '';
+              for (const frame of frames) {
+                const line = frame
+                  .split('\n')
+                  .find((l) => l.startsWith('data: '));
+                if (!line) continue;
+                try {
+                  const nextState = JSON.parse(line.slice(6)) as RoomState;
+                  if (!cancelled) {
+                    setRoomState(nextState);
+                    setLoadError('');
+                  }
+                } catch {
+                  // Ignore malformed heartbeat frames
+                }
+              }
+            }
+          } catch (streamErr) {
+            if (cancelled || (streamErr instanceof DOMException && streamErr.name === 'AbortError')) {
+              return;
+            }
+          }
+          if (!cancelled) {
+            await new Promise((r) => window.setTimeout(r, 3000));
           }
         }
       } catch (err) {
@@ -576,6 +590,7 @@ export default function App() {
               {active === 'admin' && (
                 <AdminView
                   state={roomState}
+                  authFetch={authFetch}
                   onSaveSettings={handleSaveAdminSettings}
                   onAddDnd={handleAddDnd}
                   onRemoveDnd={handleRemoveDnd}

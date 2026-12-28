@@ -1,5 +1,5 @@
-import { PhoneOff, RotateCcw, Send, Sparkles, Volume2 } from 'lucide-react';
-import { useState, type FormEvent } from 'react';
+import { CheckCircle2, KeyRound, PhoneOff, RefreshCw, RotateCcw, Send, Sparkles, Volume2 } from 'lucide-react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 
 interface ChatTurn {
   role: 'agent' | 'caller';
@@ -46,6 +46,49 @@ export function AiVoiceAgentView({ authFetch, onSaveAiCallLog }: AiVoiceAgentVie
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [savedNotice, setSavedNotice] = useState('');
+  const [geminiConfigured, setGeminiConfigured] = useState<boolean | null>(null);
+  const [geminiChecking, setGeminiChecking] = useState(false);
+  const [geminiTesting, setGeminiTesting] = useState(false);
+  const [geminiTestMsg, setGeminiTestMsg] = useState('');
+  const [geminiTestErr, setGeminiTestErr] = useState('');
+
+  const checkGeminiStatus = useCallback(async () => {
+    setGeminiChecking(true);
+    try {
+      const res = await authFetch('/api/ai-agent/status');
+      const data = await res.json();
+      if (res.ok) setGeminiConfigured(Boolean(data.configured));
+    } catch {
+      // Ignore transient check errors
+    } finally {
+      setGeminiChecking(false);
+    }
+  }, [authFetch]);
+
+  useEffect(() => {
+    void checkGeminiStatus();
+  }, [checkGeminiStatus]);
+
+  const handleTestGemini = async () => {
+    setGeminiTesting(true);
+    setGeminiTestMsg('');
+    setGeminiTestErr('');
+    try {
+      const res = await authFetch('/api/ai-agent/test', { method: 'POST' });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        setGeminiConfigured(true);
+        setGeminiTestMsg(`Connected (${data.latencyMs}ms): "${data.reply}"`);
+      } else {
+        setGeminiConfigured(Boolean(data.configured));
+        setGeminiTestErr(data?.error || 'Gemini connection test failed.');
+      }
+    } catch {
+      setGeminiTestErr('Network error while testing Gemini connection.');
+    } finally {
+      setGeminiTesting(false);
+    }
+  };
 
   const handleReset = () => {
     setTurns([{ role: 'agent', text: greeting }]);
@@ -122,7 +165,62 @@ export function AiVoiceAgentView({ authFetch, onSaveAiCallLog }: AiVoiceAgentVie
   };
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+    <div className="space-y-6">
+      <section className="bg-white border border-[#e2e8f0] rounded-xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="flex items-start gap-3">
+          <div
+            className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+              geminiConfigured ? 'bg-[#ecfdf5] text-[#15803d]' : 'bg-[#fef3c7] text-[#b45309]'
+            }`}
+          >
+            {geminiConfigured ? <CheckCircle2 className="w-4 h-4" /> : <KeyRound className="w-4 h-4" />}
+          </div>
+          <div className="space-y-1">
+            <p className="text-sm font-semibold text-[#0f172a]">
+              Gemini API:{' '}
+              {geminiConfigured === null
+                ? 'Checking server...'
+                : geminiConfigured
+                  ? 'Connected on server (gemini-helium)'
+                  : 'Not configured yet'}
+            </p>
+            <p className="text-xs text-[#64748b] leading-relaxed">
+              For security, API keys are never entered in the browser. Add or update{' '}
+              <code className="font-mono text-[#0f172a]">GEMINI_API_KEY</code> in{' '}
+              <strong className="text-[#0f172a]">Settings → Secrets</strong>, then refresh or
+              re-publish.
+            </p>
+            {geminiTestMsg && <p className="text-xs font-medium text-[#15803d]">{geminiTestMsg}</p>}
+            {geminiTestErr && (
+              <p role="alert" className="text-xs font-medium text-[#b91c1c]">
+                {geminiTestErr}
+              </p>
+            )}
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={geminiChecking}
+            onClick={checkGeminiStatus}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#cbd5e1] bg-white hover:bg-[#f8fafc] text-xs font-medium text-[#0f172a]"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${geminiChecking ? 'animate-spin' : ''}`} />
+            Check Status
+          </button>
+          <button
+            type="button"
+            disabled={geminiTesting}
+            onClick={handleTestGemini}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#182235] hover:bg-[#0f172a] disabled:opacity-60 text-white text-xs font-semibold"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            {geminiTesting ? 'Testing...' : 'Test Gemini'}
+          </button>
+        </div>
+      </section>
+
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
       {/* Configuration */}
       <section className="xl:col-span-5 bg-white border border-[#e2e8f0] rounded-xl p-6 space-y-4">
         <div className="flex items-center gap-2">
@@ -324,6 +422,7 @@ export function AiVoiceAgentView({ authFetch, onSaveAiCallLog }: AiVoiceAgentVie
           </button>
         </form>
       </section>
+      </div>
     </div>
   );
 }

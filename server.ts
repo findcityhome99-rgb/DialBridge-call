@@ -251,7 +251,7 @@ function createRoomForUser(ownerUid: string): RoomState {
   const now = Date.now();
   return {
     ownerUid,
-    roomId: `rm_${crypto.randomBytes(4).toString('hex')}`,
+    roomId: `rm_${hashSecret(`dialbridge-room:${ownerUid}`).slice(0, 8)}`,
     roomLabel: 'Private Phone Room',
     pairingCode: generatePairingCode(),
     pairedDevice: null,
@@ -559,17 +559,25 @@ function rateLimitV1(req: AuthenticatedRequest, res: Response, next: NextFunctio
 function requireApiKey(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
   const authHeader = req.header('authorization') || '';
   const xApiKey = req.header('x-api-key') || '';
+  const xDeviceToken = req.header('x-device-token') || '';
+  const xRoomToken = req.header('x-room-token') || '';
   let candidate = '';
 
   if (authHeader.toLowerCase().startsWith('bearer ')) {
     candidate = authHeader.slice(7).trim();
+  } else if (authHeader.toLowerCase().startsWith('token ')) {
+    candidate = authHeader.slice(6).trim();
   } else if (xApiKey) {
     candidate = xApiKey.trim();
+  } else if (xDeviceToken) {
+    candidate = xDeviceToken.trim();
+  } else if (xRoomToken) {
+    candidate = xRoomToken.trim();
   }
 
   if (!candidate) {
     res.status(401).json({
-      error: 'Missing API key. Pass Authorization: Bearer <API_KEY> or X-API-Key header.',
+      error: 'Missing API key. Pass Authorization: Bearer <API_KEY>, X-API-Key, or X-Device-Token header.',
     });
     return;
   }
@@ -800,17 +808,44 @@ function handleDevicePair(req: Request, res: Response): void {
   // Keep room key list bounded
   matchedRoom.apiKeys = matchedRoom.apiKeys.slice(0, 20);
 
+  // Clear failed pairing counter for this caller/room on successful pair
+  const callerIp = (req.ip || req.socket.remoteAddress || 'unknown').toString();
+  pairAttemptBuckets.delete(`${callerIp}:${roomId.toLowerCase()}`);
+
   broadcastRoom(matchedRoom);
 
   res.json({
     ok: true,
+    connected: true,
     paired: true,
     status: 'paired',
     roomId: matchedRoom.roomId,
     token: rawToken,
     deviceToken: rawToken,
     apiKey: rawToken,
+    pollIntervalMs: 3000,
+    pollUrl: '/api/device/commands',
+    heartbeatUrl: '/api/device/heartbeat',
+    eventsUrl: '/api/device/events',
     pairedDevice: matchedRoom.pairedDevice,
+  });
+}
+
+function handleDeviceStatus(req: AuthenticatedRequest, res: Response): void {
+  const room = req.room!;
+  pruneExpiredCommands(room);
+  res.json({
+    ok: true,
+    connected: Boolean(room.pairedDevice),
+    paired: Boolean(room.pairedDevice),
+    status: room.pairedDevice ? 'online' : 'unpaired',
+    roomId: room.roomId,
+    pairedDevice: room.pairedDevice,
+    activeCall: room.activeCall,
+    pendingCommandsCount: room.pendingCommands.length,
+    pollUrl: '/api/device/commands',
+    heartbeatUrl: '/api/device/heartbeat',
+    eventsUrl: '/api/device/events',
   });
 }
 
@@ -940,6 +975,10 @@ app.get('/api/device/poll', requireApiKey, rateLimitV1, handleDeviceCommands);
 app.get('/v1/api/device/poll', requireApiKey, rateLimitV1, handleDeviceCommands);
 app.post('/api/device/ack', requireApiKey, rateLimitV1, handleDeviceAck);
 app.post('/v1/api/device/ack', requireApiKey, rateLimitV1, handleDeviceAck);
+app.get('/api/device/status', requireApiKey, rateLimitV1, handleDeviceStatus);
+app.get('/v1/api/device/status', requireApiKey, rateLimitV1, handleDeviceStatus);
+app.post('/api/device/reconnect', requireApiKey, rateLimitV1, handleDeviceStatus);
+app.post('/v1/api/device/reconnect', requireApiKey, rateLimitV1, handleDeviceStatus);
 
 // ---------- External REST API (/api/v1/*, room API-key authenticated) ----------
 
@@ -1628,6 +1667,41 @@ app.post('/api/admin/reset', requireFirebaseAuth, (req: AuthenticatedRequest, re
   res.json({ ok: true, state: getClientSafeState(fresh) });
 });
 
+// Server-side Gemini AI Voice Agent status & connection check (never exposes API key)
+app.get('/api/ai-agent/status', requireFirebaseAuth, (_req: AuthenticatedRequest, res) => {
+  const configured = Boolean(process.env.GEMINI_API_KEY?.trim());
+  res.json({
+    ok: true,
+    configured,
+    model: 'gemini-helium',
+    secretName: 'GEMINI_API_KEY',
+  });
+});
+
+app.post('/api/ai-agent/test', requireFirebaseAuth, async (_req: AuthenticatedRequest, res) => {
+  const started = Date.now();
+  try {
+    const ai = getGeminiClient();
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      input: 'Reply with a short two-word confirmation: Gemini ready.',
+      generation_config: { thinking_level: 'low' },
+      store: false,
+    });
+    res.json({
+      ok: true,
+      configured: true,
+      model: 'gemini-helium',
+      latencyMs: Date.now() - started,
+      reply: (interaction.output_text || 'Gemini ready.').trim().slice(0, 120),
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unable to reach Gemini API.';
+    const status = message.includes('GEMINI_API_KEY is not configured') ? 400 : 502;
+    res.status(status).json({ ok: false, configured: Boolean(process.env.GEMINI_API_KEY?.trim()), error: message });
+  }
+});
+
 // Server-side Gemini AI Voice Agent
 app.post('/api/ai-agent/reply', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
   try {
@@ -1768,6 +1842,12 @@ app.use('/api', (_req, res) => {
 
 app.use('/v1/api', (_req, res) => {
   res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+app.use('/ws', (_req, res) => {
+  res.status(426).json({
+    error: 'WebSocket upgrade is not supported on this host. Use HTTP polling at GET /api/device/commands and POST /api/device/heartbeat.',
+  });
 });
 
 // ---------- Vite Dev / Static Prod Server ----------
