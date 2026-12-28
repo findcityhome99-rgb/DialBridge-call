@@ -79,6 +79,12 @@ export function PairPhoneModal({
   const [sim2Number, setSim2Number] = useState('+919800445566');
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState(false);
+
+  const serverUrl =
+    typeof window !== 'undefined' && window.location.origin
+      ? window.location.origin
+      : 'https://dialbridge.ai.studio';
 
   const qrMatrix = useMemo(
     () => buildQrGrid(`${roomId}:${pairingCode}`),
@@ -92,6 +98,16 @@ export function PairPhoneModal({
       await navigator.clipboard.writeText(`${roomId} | ${pairingCode}`);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const handleCopyUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(serverUrl);
+      setCopiedUrl(true);
+      window.setTimeout(() => setCopiedUrl(false), 1800);
     } catch {
       // Ignore clipboard failure
     }
@@ -181,6 +197,20 @@ export function PairPhoneModal({
                 {pairingCode}
               </p>
               <p className="text-xs font-mono text-[#64748b]">Room: {roomId}</p>
+            </div>
+            <div className="mt-3 w-full rounded-md border border-[#e2e8f0] bg-white px-2.5 py-2 flex items-center justify-between gap-2">
+              <div className="min-w-0 text-left">
+                <p className="text-[10px] font-medium text-[#64748b]">Server URL (no /v1)</p>
+                <p className="font-mono text-[11px] text-[#0f172a] truncate">{serverUrl}</p>
+              </div>
+              <button
+                type="button"
+                onClick={handleCopyUrl}
+                aria-label="Copy server URL"
+                className="p-1.5 rounded border border-[#cbd5e1] text-[#334155] hover:bg-[#f1f5f9] shrink-0"
+              >
+                {copiedUrl ? <Check className="w-3 h-3 text-[#15803d]" /> : <Copy className="w-3 h-3" />}
+              </button>
             </div>
             <div className="mt-4 flex items-center gap-2">
               <button

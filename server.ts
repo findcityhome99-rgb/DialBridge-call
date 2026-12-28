@@ -564,6 +564,250 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'dialbridge' });
 });
 
+// ---------- Android Companion Device Pairing & Sync (/api/device/* & /v1/api/device/*) ----------
+
+const pairAttemptBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function rateLimitDevicePair(req: Request, res: Response, next: NextFunction): void {
+  const ip = (req.ip || req.socket.remoteAddress || 'unknown').toString();
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const rawRoom =
+    typeof body.roomId === 'string'
+      ? body.roomId
+      : typeof body.room_id === 'string'
+        ? body.room_id
+        : '';
+  const safeRoomKey = rawRoom.trim().toLowerCase().slice(0, 64) || 'unknown';
+  const roomKey = `${ip}:${safeRoomKey}`;
+  const ipKey = `ip:${ip}`;
+  const now = Date.now();
+  const windowMs = 15 * 60_000;
+  const maxRoomAttempts = 8;
+  const maxIpAttempts = 25;
+
+  if (pairAttemptBuckets.size > 5000) {
+    for (const [k, v] of pairAttemptBuckets) {
+      if (now >= v.resetAt) pairAttemptBuckets.delete(k);
+    }
+  }
+
+  for (const [key, limit] of [
+    [roomKey, maxRoomAttempts],
+    [ipKey, maxIpAttempts],
+  ] as const) {
+    const bucket = pairAttemptBuckets.get(key);
+    if (!bucket || now >= bucket.resetAt) {
+      pairAttemptBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    } else if (bucket.count >= limit) {
+      res.setHeader('Retry-After', String(Math.ceil((bucket.resetAt - now) / 1000)));
+      res.status(429).json({
+        error: 'Too many pairing attempts. Please wait a few minutes and try again.',
+      });
+      return;
+    } else {
+      bucket.count += 1;
+    }
+  }
+  next();
+}
+
+function constantTimeMatch(a: string, b: string): boolean {
+  const ha = Buffer.from(hashSecret(a), 'hex');
+  const hb = Buffer.from(hashSecret(b), 'hex');
+  return ha.length === hb.length && crypto.timingSafeEqual(ha, hb);
+}
+
+function pickString(source: Record<string, unknown>, keys: string[], maxLen: number): string {
+  for (const key of keys) {
+    const val = source[key];
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim().slice(0, maxLen);
+    }
+  }
+  return '';
+}
+
+function handleDevicePair(req: Request, res: Response): void {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const roomId = pickString(body, ['roomId', 'room_id'], 64);
+  const pairingCodeRaw = pickString(body, ['pairingCode', 'pairing_code', 'code'], 16);
+  const pairingCode = pairingCodeRaw.replace(/\D/g, '').slice(0, 6);
+
+  if (!roomId || pairingCode.length !== 6) {
+    res.status(400).json({ error: 'Valid roomId and 6-digit pairingCode are required.' });
+    return;
+  }
+
+  // Locate room by roomId without leaking existence
+  let matchedRoom: RoomState | null = null;
+  for (const candidate of rooms.values()) {
+    if (constantTimeMatch(candidate.roomId, roomId)) {
+      matchedRoom = candidate;
+      break;
+    }
+  }
+
+  if (!matchedRoom || !constantTimeMatch(matchedRoom.pairingCode, pairingCode)) {
+    res.status(401).json({
+      error: 'Invalid room ID or pairing code. Check your DialBridge web dashboard for the latest code.',
+    });
+    return;
+  }
+
+  const deviceName =
+    pickString(body, ['deviceName', 'device_name', 'name'], 60) || 'Android Companion';
+  const model =
+    pickString(body, ['model', 'deviceModel', 'device_model'], 60) || 'DialBridge Agent';
+  const androidVersion =
+    pickString(body, ['androidVersion', 'android_version'], 20) || 'Android';
+  const rawBattery = Number(body.battery);
+  const battery = Number.isFinite(rawBattery)
+    ? Math.max(0, Math.min(100, Math.round(rawBattery)))
+    : 100;
+
+  const sim1Obj = (body.sim1 && typeof body.sim1 === 'object' ? body.sim1 : {}) as Record<string, unknown>;
+  const sim2Obj = (body.sim2 && typeof body.sim2 === 'object' ? body.sim2 : {}) as Record<string, unknown>;
+
+  const sim1Carrier =
+    pickString(body, ['sim1Carrier', 'sim1_carrier'], 30) ||
+    pickString(sim1Obj, ['carrier', 'operator', 'name'], 30) ||
+    'SIM 1';
+  const sim1NumberRaw =
+    pickString(body, ['sim1Number', 'sim1_number'], 24) ||
+    pickString(sim1Obj, ['number', 'phoneNumber'], 24);
+  const sim2Carrier =
+    pickString(body, ['sim2Carrier', 'sim2_carrier'], 30) ||
+    pickString(sim2Obj, ['carrier', 'operator', 'name'], 30) ||
+    'SIM 2';
+  const sim2NumberRaw =
+    pickString(body, ['sim2Number', 'sim2_number'], 24) ||
+    pickString(sim2Obj, ['number', 'phoneNumber'], 24);
+
+  matchedRoom.pairedDevice = {
+    name: deviceName,
+    model,
+    androidVersion,
+    battery,
+    connectedAt: new Date().toISOString(),
+    sim1: {
+      slot: 1,
+      carrier: sim1Carrier,
+      number: normalizePhone(sim1NumberRaw) || matchedRoom.pairedDevice?.sim1.number || '',
+      signalStrength: 4,
+      active: true,
+    },
+    sim2: {
+      slot: 2,
+      carrier: sim2Carrier,
+      number: normalizePhone(sim2NumberRaw) || matchedRoom.pairedDevice?.sim2.number || '',
+      signalStrength: 3,
+      active: true,
+    },
+  };
+
+  // Rotate one-time 6-digit pairing code immediately after successful pairing
+  matchedRoom.pairingCode = generatePairingCode();
+
+  // Issue a scoped device token (stored as SHA-256 hash only)
+  const rawToken = `db_dev_${crypto.randomBytes(24).toString('base64url')}`;
+  matchedRoom.apiKeys.unshift({
+    id: makeId('devkey'),
+    label: `Android Agent (${deviceName})`,
+    prefix: `${rawToken.slice(0, 12)}...`,
+    hash: hashSecret(rawToken),
+    createdAt: new Date().toISOString(),
+    lastUsedAt: new Date().toISOString(),
+  });
+  // Keep room key list bounded
+  matchedRoom.apiKeys = matchedRoom.apiKeys.slice(0, 20);
+
+  broadcastRoom(matchedRoom);
+
+  res.json({
+    ok: true,
+    paired: true,
+    status: 'paired',
+    roomId: matchedRoom.roomId,
+    token: rawToken,
+    deviceToken: rawToken,
+    apiKey: rawToken,
+    pairedDevice: matchedRoom.pairedDevice,
+  });
+}
+
+function handleDeviceHeartbeat(req: AuthenticatedRequest, res: Response): void {
+  const room = req.room!;
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  if (room.pairedDevice) {
+    const rawBattery = Number(body.battery);
+    if (Number.isFinite(rawBattery)) {
+      room.pairedDevice.battery = Math.max(0, Math.min(100, Math.round(rawBattery)));
+    }
+    const devName = pickString(body, ['deviceName', 'device_name', 'name'], 60);
+    if (devName) room.pairedDevice.name = devName;
+    broadcastRoom(room);
+  }
+  res.json({
+    ok: true,
+    status: 'online',
+    roomId: room.roomId,
+    activeCall: room.activeCall,
+  });
+}
+
+function handleDeviceCommands(req: AuthenticatedRequest, res: Response): void {
+  const room = req.room!;
+  res.json({
+    ok: true,
+    roomId: room.roomId,
+    commands: [],
+    activeCall: room.activeCall,
+  });
+}
+
+function handleDeviceEvents(req: AuthenticatedRequest, res: Response): void {
+  const room = req.room!;
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const eventType = pickString(body, ['event', 'type'], 40);
+  const numberRaw = pickString(body, ['number', 'from', 'phoneNumber'], 24);
+  const cleanNumber = normalizePhone(numberRaw);
+  const simSlot = isValidSimSlot(body.simSlot) ? body.simSlot : 1;
+
+  if (eventType === 'sms.received' && cleanNumber) {
+    const message = pickString(body, ['message', 'body', 'text'], 1000);
+    if (message) {
+      const record: SmsLogRecord = {
+        id: makeId('sms'),
+        number: cleanNumber,
+        name: pickString(body, ['name'], 60) || cleanNumber,
+        direction: 'incoming',
+        simSlot,
+        message,
+        source: 'sms-panel',
+        status: 'received',
+        timestamp: new Date().toISOString(),
+      };
+      room.smsLog.unshift(record);
+      room.smsLog = room.smsLog.slice(0, 200);
+      broadcastRoom(room);
+      void dispatchWebhook(room, 'sms.received', { ...record });
+    }
+  } else if (eventType === 'call.ended' && room.activeCall) {
+    finalizeActiveCall(room, 'completed');
+  }
+
+  res.json({ ok: true, received: true });
+}
+
+app.post('/api/device/pair', rateLimitDevicePair, handleDevicePair);
+app.post('/v1/api/device/pair', rateLimitDevicePair, handleDevicePair);
+app.post('/api/device/heartbeat', requireApiKey, rateLimitV1, handleDeviceHeartbeat);
+app.post('/v1/api/device/heartbeat', requireApiKey, rateLimitV1, handleDeviceHeartbeat);
+app.get('/api/device/commands', requireApiKey, rateLimitV1, handleDeviceCommands);
+app.get('/v1/api/device/commands', requireApiKey, rateLimitV1, handleDeviceCommands);
+app.post('/api/device/events', requireApiKey, rateLimitV1, handleDeviceEvents);
+app.post('/v1/api/device/events', requireApiKey, rateLimitV1, handleDeviceEvents);
+
 // ---------- External REST API (/api/v1/*, room API-key authenticated) ----------
 
 app.post('/api/v1/calls', requireApiKey, rateLimitV1, (req: AuthenticatedRequest, res) => {
@@ -1294,6 +1538,10 @@ app.get('/api/apk/project.zip', requireFirebaseAuth, (req: AuthenticatedRequest,
 });
 
 app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+app.use('/v1/api', (_req, res) => {
   res.status(404).json({ error: 'API endpoint not found.' });
 });
 
