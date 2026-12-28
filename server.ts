@@ -146,6 +146,54 @@ interface DeviceCommand {
   createdAt: string;
 }
 
+interface WaOtpStoredKey {
+  id: string;
+  label: string;
+  prefix: string;
+  hash: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+type WaOtpStyle = 'plain' | 'spaced' | 'spaced_grouped';
+
+interface WaOtpApp {
+  id: string;
+  name: string;
+  slug: string;
+  template: string;
+  otpLength: 4 | 6 | 8;
+  otpStyle: WaOtpStyle;
+  boldOtp: boolean;
+  ttlSeconds: number;
+  spintaxEnabled: boolean;
+  apiKeys: WaOtpStoredKey[];
+  createdAt: string;
+  stats: {
+    sent: number;
+    verified: number;
+    failed: number;
+  };
+}
+
+interface WaOtpChallenge {
+  hash: string;
+  expiresAt: number;
+  attempts: number;
+}
+
+interface WaOtpLogRecord {
+  id: string;
+  appId: string;
+  appName: string;
+  phone: string;
+  event: 'otp_sent' | 'otp_verified' | 'otp_failed' | 'otp_expired' | 'cooldown_hit' | 'send_error';
+  status: 'ok' | 'warn' | 'error';
+  provider: 'meta' | 'sandbox';
+  detail: string;
+  timestamp: string;
+}
+
 interface RoomState {
   ownerUid: string;
   roomId: string;
@@ -161,6 +209,10 @@ interface RoomState {
   webhookConfig: WebhookConfig;
   webhookDeliveries: WebhookDelivery[];
   rateLimitPerMinute: number;
+  waOtpApps: WaOtpApp[];
+  waOtpChallenges: Map<string, WaOtpChallenge>;
+  waOtpCooldowns: Map<string, number>;
+  waOtpLogs: WaOtpLogRecord[];
 }
 
 interface AuthenticatedRequest extends Request {
@@ -317,7 +369,548 @@ function createRoomForUser(ownerUid: string): RoomState {
     },
     webhookDeliveries: [],
     rateLimitPerMinute: 60,
+    waOtpApps: [
+      {
+        id: makeId('waapp'),
+        name: 'DialBridge Auth',
+        slug: 'dialbridge-auth',
+        template: DEFAULT_WA_OTP_TEMPLATE,
+        otpLength: 6,
+        otpStyle: 'spaced_grouped',
+        boldOtp: true,
+        ttlSeconds: 300,
+        spintaxEnabled: false,
+        apiKeys: [],
+        createdAt: new Date(now).toISOString(),
+        stats: { sent: 0, verified: 0, failed: 0 },
+      },
+    ],
+    waOtpChallenges: new Map(),
+    waOtpCooldowns: new Map(),
+    waOtpLogs: [],
   };
+}
+
+// ---------- WhatsApp OTP (OpenWA-OTP merged module) ----------
+
+const DEFAULT_WA_OTP_TEMPLATE = [
+  '*{{appName}}* — Verification Code',
+  '',
+  'Your one-time password (OTP) is:',
+  '',
+  '{{otp}}',
+  '',
+  'Valid for *{{expiry}} minutes*.',
+  'Do not share this code with anyone.',
+].join('\n');
+
+const WA_OTP_COOLDOWN_SEC = Math.max(10, Number(process.env.RECIPIENT_COOLDOWN_SECONDS || 60));
+const WA_OTP_MAX_ATTEMPTS = Math.max(3, Math.min(10, Number(process.env.OTP_MAX_ATTEMPTS || 5)));
+const WA_OTP_MAX_LOGS = 100;
+
+const WA_INTRO_VARIATIONS = [
+  'Your one-time password (OTP) is:',
+  'Here is your verification code:',
+  'Use this one-time code to continue:',
+];
+
+const WA_FOOTNOTE_VARIATIONS = [
+  'Do not share this code with anyone.',
+  'Please keep this verification code private.',
+  'For your security, never share this OTP.',
+  'If you did not request this, you can safely ignore this message.',
+];
+
+function getWaProviderStatus(): {
+  provider: 'meta' | 'sandbox';
+  metaConfigured: boolean;
+  apiVersion: string;
+  phoneNumberId: string;
+  accessToken: string;
+  templateName: string;
+  templateLang: string;
+} {
+  const apiVersion = (process.env.WHATSAPP_API_VERSION || 'v21.0').trim();
+  const phoneNumberId = (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
+  const accessToken = (process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
+  const templateName = (process.env.WHATSAPP_TEMPLATE_NAME || 'otp_verification').trim();
+  const templateLang = (process.env.WHATSAPP_TEMPLATE_LANG || 'en_US').trim();
+  const metaConfigured = Boolean(phoneNumberId && accessToken);
+  const requested = (process.env.WHATSAPP_PROVIDER || 'sandbox').trim().toLowerCase();
+  const provider: 'meta' | 'sandbox' = requested === 'meta' && metaConfigured ? 'meta' : 'sandbox';
+  return {
+    provider,
+    metaConfigured,
+    apiVersion,
+    phoneNumberId,
+    accessToken,
+    templateName,
+    templateLang,
+  };
+}
+
+function normalizeWaPhone(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length === 10) return `91${digits}`;
+  if (digits.length < 10 || digits.length > 15) return '';
+  return digits;
+}
+
+function slugifyWaApp(name: string): string {
+  return name
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+}
+
+function generateWaOtp(length: 4 | 6 | 8): string {
+  const len = length === 4 || length === 8 ? length : 6;
+  const min = 10 ** (len - 1);
+  const max = 10 ** len;
+  return String(crypto.randomInt(min, max));
+}
+
+function formatWaOtpValue(otp: string, style: WaOtpStyle, bold: boolean): string {
+  let formatted = otp;
+  if (style === 'spaced_grouped') {
+    if (otp.length === 6) {
+      formatted = `${otp.slice(0, 3).split('').join(' ')}  ${otp.slice(3).split('').join(' ')}`;
+    } else if (otp.length === 4) {
+      formatted = `${otp.slice(0, 2).split('').join(' ')}  ${otp.slice(2).split('').join(' ')}`;
+    } else if (otp.length === 8) {
+      formatted = `${otp.slice(0, 4).split('').join(' ')}  ${otp.slice(4).split('').join(' ')}`;
+    } else {
+      formatted = otp.split('').join(' ');
+    }
+  } else if (style === 'spaced') {
+    formatted = otp.split('').join(' ');
+  }
+  return bold ? `*${formatted}*` : formatted;
+}
+
+function applyWaSpintax(text: string): string {
+  return text.replace(/\{([^{}]+)\}/g, (match, group: string) => {
+    if (!group.includes('|')) return match;
+    const options = group
+      .split('|')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (options.length === 0) return match;
+    return options[crypto.randomInt(0, options.length)];
+  });
+}
+
+function renderWaOtpMessage(app: WaOtpApp, otp: string): string {
+  let body = (app.template || DEFAULT_WA_OTP_TEMPLATE).trim();
+  const formattedOtp = formatWaOtpValue(otp, app.otpStyle, app.boldOtp);
+  const expiryMinutes = Math.max(1, Math.round(app.ttlSeconds / 60));
+
+  if (app.spintaxEnabled) {
+    body = applyWaSpintax(body);
+    if (body.includes('Your one-time password (OTP) is:')) {
+      body = body.replace(
+        'Your one-time password (OTP) is:',
+        WA_INTRO_VARIATIONS[crypto.randomInt(0, WA_INTRO_VARIATIONS.length)],
+      );
+    }
+    if (body.includes('Do not share this code with anyone.')) {
+      body = body.replace(
+        'Do not share this code with anyone.',
+        WA_FOOTNOTE_VARIATIONS[crypto.randomInt(0, WA_FOOTNOTE_VARIATIONS.length)],
+      );
+    }
+  }
+
+  return body
+    .replaceAll('{{appName}}', app.name)
+    .replaceAll('{{otp}}', formattedOtp)
+    .replaceAll('{{expiry}}', String(expiryMinutes));
+}
+
+function hashWaOtp(appId: string, phone: string, otp: string): string {
+  return crypto.createHash('sha256').update(`${appId}:${phone}:${otp}`).digest('hex');
+}
+
+function verifyHexHash(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'hex');
+  const bufB = Buffer.from(b, 'hex');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function pruneWaOtpState(room: RoomState): void {
+  const now = Date.now();
+  for (const [key, rec] of room.waOtpChallenges.entries()) {
+    if (rec.expiresAt <= now) room.waOtpChallenges.delete(key);
+  }
+  for (const [phone, until] of room.waOtpCooldowns.entries()) {
+    if (until <= now) room.waOtpCooldowns.delete(phone);
+  }
+}
+
+function addWaOtpLog(
+  room: RoomState,
+  entry: Omit<WaOtpLogRecord, 'id' | 'timestamp'>,
+): void {
+  room.waOtpLogs.unshift({
+    id: makeId('walog'),
+    ...entry,
+    timestamp: new Date().toISOString(),
+  });
+  if (room.waOtpLogs.length > WA_OTP_MAX_LOGS) {
+    room.waOtpLogs = room.waOtpLogs.slice(0, WA_OTP_MAX_LOGS);
+  }
+}
+
+function serializeWaOtpApp(app: WaOtpApp) {
+  return {
+    id: app.id,
+    name: app.name,
+    slug: app.slug,
+    template: app.template,
+    otpLength: app.otpLength,
+    otpStyle: app.otpStyle,
+    boldOtp: app.boldOtp,
+    ttlSeconds: app.ttlSeconds,
+    spintaxEnabled: app.spintaxEnabled,
+    createdAt: app.createdAt,
+    stats: app.stats,
+    apiKeys: app.apiKeys.map((k) => ({
+      id: k.id,
+      label: k.label,
+      prefix: k.prefix,
+      createdAt: k.createdAt,
+      lastUsedAt: k.lastUsedAt,
+    })),
+  };
+}
+
+function createWaOtpKey(app: WaOtpApp, label: string): {
+  rawKey: string;
+  summary: { id: string; label: string; prefix: string; createdAt: string; lastUsedAt: string | null };
+} {
+  const rawKey = `wa_live_${crypto.randomBytes(24).toString('hex')}`;
+  const stored: WaOtpStoredKey = {
+    id: makeId('wak'),
+    label: label.trim().slice(0, 50) || 'Default key',
+    prefix: `${rawKey.slice(0, 14)}…`,
+    hash: hashSecret(rawKey),
+    createdAt: new Date().toISOString(),
+    lastUsedAt: null,
+  };
+  app.apiKeys.unshift(stored);
+  app.apiKeys = app.apiKeys.slice(0, 10);
+  return {
+    rawKey,
+    summary: {
+      id: stored.id,
+      label: stored.label,
+      prefix: stored.prefix,
+      createdAt: stored.createdAt,
+      lastUsedAt: stored.lastUsedAt,
+    },
+  };
+}
+
+async function sendWaViaMetaOrSandbox(params: {
+  to: string;
+  otp: string;
+}): Promise<{ id: string | null; provider: 'meta' | 'sandbox'; senderLabel: string }> {
+  const cfg = getWaProviderStatus();
+  if (cfg.provider === 'sandbox') {
+    return {
+      id: `sbx_${crypto.randomBytes(6).toString('hex')}`,
+      provider: 'sandbox',
+      senderLabel: 'Sandbox Simulator',
+    };
+  }
+
+  const safeVersion = /^v\d+\.\d+$/.test(cfg.apiVersion) ? cfg.apiVersion : 'v21.0';
+  const safePhoneId = encodeURIComponent(cfg.phoneNumberId);
+  const url = `https://graph.facebook.com/${safeVersion}/${safePhoneId}/messages`;
+
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${cfg.accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      messaging_product: 'whatsapp',
+      to: params.to,
+      type: 'template',
+      template: {
+        name: cfg.templateName,
+        language: { code: cfg.templateLang },
+        components: [
+          { type: 'body', parameters: [{ type: 'text', text: params.otp }] },
+          {
+            type: 'button',
+            sub_type: 'url',
+            index: '0',
+            parameters: [{ type: 'text', text: params.otp }],
+          },
+        ],
+      },
+    }),
+  });
+
+  const data = (await response.json().catch(() => ({}))) as {
+    messages?: Array<{ id?: string }>;
+    error?: { message?: string };
+  };
+  if (!response.ok) {
+    throw new Error(data?.error?.message || `Meta Cloud API error (${response.status})`);
+  }
+
+  return {
+    id: data?.messages?.[0]?.id ?? null,
+    provider: 'meta',
+    senderLabel: 'Meta Cloud API',
+  };
+}
+
+async function issueAndSendWaOtp(
+  room: RoomState,
+  app: WaOtpApp,
+  rawPhone: unknown,
+  opts: { allowSandboxEcho: boolean },
+): Promise<
+  | {
+      ok: true;
+      phone: string;
+      expiresIn: number;
+      provider: 'meta' | 'sandbox';
+      messageId: string | null;
+      previewText: string;
+      sandboxOtp?: string;
+    }
+  | { ok: false; status: number; error: string; retryAfter?: number }
+> {
+  pruneWaOtpState(room);
+  const phone = normalizeWaPhone(rawPhone);
+  if (!phone) {
+    return { ok: false, status: 400, error: 'Enter a valid phone number with country code (e.g. 919876543210).' };
+  }
+
+  const cooldownUntil = room.waOtpCooldowns.get(phone);
+  if (cooldownUntil && cooldownUntil > Date.now()) {
+    const retryAfter = Math.ceil((cooldownUntil - Date.now()) / 1000);
+    const cfg = getWaProviderStatus();
+    addWaOtpLog(room, {
+      appId: app.id,
+      appName: app.name,
+      phone: `+${phone}`,
+      event: 'cooldown_hit',
+      status: 'warn',
+      provider: cfg.provider,
+      detail: `Rate cooldown active (${retryAfter}s remaining)`,
+    });
+    return {
+      ok: false,
+      status: 429,
+      error: `Please wait ${retryAfter}s before requesting another OTP for this number.`,
+      retryAfter,
+    };
+  }
+
+  const otp = generateWaOtp(app.otpLength);
+  const previewText = renderWaOtpMessage(app, otp);
+
+  try {
+    const delivery = await sendWaViaMetaOrSandbox({ to: phone, otp });
+    const expiresAt = Date.now() + app.ttlSeconds * 1000;
+    room.waOtpChallenges.set(`${app.id}:${phone}`, {
+      hash: hashWaOtp(app.id, phone, otp),
+      expiresAt,
+      attempts: 0,
+    });
+    room.waOtpCooldowns.set(phone, Date.now() + WA_OTP_COOLDOWN_SEC * 1000);
+    app.stats.sent += 1;
+    addWaOtpLog(room, {
+      appId: app.id,
+      appName: app.name,
+      phone: `+${phone}`,
+      event: 'otp_sent',
+      status: 'ok',
+      provider: delivery.provider,
+      detail:
+        delivery.provider === 'meta'
+          ? `Sent via Meta Cloud API (${app.otpLength} digits)`
+          : `Simulated via Sandbox (${app.otpLength} digits)`,
+    });
+
+    return {
+      ok: true,
+      phone: `+${phone}`,
+      expiresIn: app.ttlSeconds,
+      provider: delivery.provider,
+      messageId: delivery.id,
+      previewText,
+      ...(opts.allowSandboxEcho && delivery.provider === 'sandbox' ? { sandboxOtp: otp } : {}),
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to deliver WhatsApp OTP.';
+    const cfg = getWaProviderStatus();
+    addWaOtpLog(room, {
+      appId: app.id,
+      appName: app.name,
+      phone: `+${phone}`,
+      event: 'send_error',
+      status: 'error',
+      provider: cfg.provider,
+      detail: msg.slice(0, 140),
+    });
+    return { ok: false, status: 502, error: msg };
+  }
+}
+
+function verifyWaOtpChallenge(
+  room: RoomState,
+  app: WaOtpApp,
+  rawPhone: unknown,
+  rawOtp: unknown,
+): { ok: true; phone: string } | { ok: false; status: number; error: string; attemptsLeft?: number } {
+  pruneWaOtpState(room);
+  const phone = normalizeWaPhone(rawPhone);
+  if (!phone) {
+    return { ok: false, status: 400, error: 'Valid phone number is required.' };
+  }
+  const cleanOtp = typeof rawOtp === 'string' || typeof rawOtp === 'number' ? String(rawOtp).replace(/\D/g, '') : '';
+  if (!cleanOtp) {
+    return { ok: false, status: 400, error: 'OTP code is required.' };
+  }
+
+  const key = `${app.id}:${phone}`;
+  const record = room.waOtpChallenges.get(key);
+  const cfg = getWaProviderStatus();
+
+  if (!record) {
+    app.stats.failed += 1;
+    addWaOtpLog(room, {
+      appId: app.id,
+      appName: app.name,
+      phone: `+${phone}`,
+      event: 'otp_expired',
+      status: 'warn',
+      provider: cfg.provider,
+      detail: 'OTP not found, expired, or already used',
+    });
+    return { ok: false, status: 400, error: 'OTP not found, expired, or already used.' };
+  }
+
+  if (Date.now() > record.expiresAt) {
+    room.waOtpChallenges.delete(key);
+    app.stats.failed += 1;
+    addWaOtpLog(room, {
+      appId: app.id,
+      appName: app.name,
+      phone: `+${phone}`,
+      event: 'otp_expired',
+      status: 'warn',
+      provider: cfg.provider,
+      detail: 'OTP expired before verification',
+    });
+    return { ok: false, status: 400, error: 'OTP expired. Request a new code.' };
+  }
+
+  if (record.attempts >= WA_OTP_MAX_ATTEMPTS) {
+    room.waOtpChallenges.delete(key);
+    app.stats.failed += 1;
+    return { ok: false, status: 429, error: 'Too many invalid attempts. Request a new OTP.' };
+  }
+
+  record.attempts += 1;
+  const candidate = hashWaOtp(app.id, phone, cleanOtp);
+  if (!verifyHexHash(record.hash, candidate)) {
+    const attemptsLeft = Math.max(0, WA_OTP_MAX_ATTEMPTS - record.attempts);
+    if (attemptsLeft === 0) room.waOtpChallenges.delete(key);
+    app.stats.failed += 1;
+    addWaOtpLog(room, {
+      appId: app.id,
+      appName: app.name,
+      phone: `+${phone}`,
+      event: 'otp_failed',
+      status: 'warn',
+      provider: cfg.provider,
+      detail: `Invalid OTP (${attemptsLeft} attempts left)`,
+    });
+    return { ok: false, status: 400, error: 'Invalid OTP.', attemptsLeft };
+  }
+
+  room.waOtpChallenges.delete(key);
+  app.stats.verified += 1;
+  addWaOtpLog(room, {
+    appId: app.id,
+    appName: app.name,
+    phone: `+${phone}`,
+    event: 'otp_verified',
+    status: 'ok',
+    provider: cfg.provider,
+    detail: 'OTP verified successfully',
+  });
+  return { ok: true, phone: `+${phone}` };
+}
+
+function extractWaApiKeyFromReq(req: Request): string {
+  const xKey = req.header('x-api-key');
+  if (xKey && xKey.trim()) return xKey.trim();
+  const authHeader = req.header('authorization') || '';
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  return '';
+}
+
+function findWaAppBySlugAndKey(
+  slug: string,
+  rawKey: string,
+): { room: RoomState; app: WaOtpApp } | null {
+  if (!rawKey) return null;
+  const candidateHash = Buffer.from(hashSecret(rawKey), 'hex');
+  for (const room of rooms.values()) {
+    const app = room.waOtpApps.find((entry) => entry.slug === slug);
+    if (!app) continue;
+    const matchedKey = app.apiKeys.find((k) => {
+      const storedHash = Buffer.from(k.hash, 'hex');
+      return (
+        storedHash.length === candidateHash.length &&
+        crypto.timingSafeEqual(storedHash, candidateHash)
+      );
+    });
+    if (matchedKey) {
+      matchedKey.lastUsedAt = new Date().toISOString();
+      return { room, app };
+    }
+  }
+  return null;
+}
+
+const waPublicBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function rateLimitWaOtpPublic(req: Request, res: Response, next: NextFunction): void {
+  const ip = (req.ip || req.socket.remoteAddress || 'unknown').toString();
+  const slug = String(req.params.slug || 'default');
+  const key = `wa:${ip}:${slug}`;
+  const now = Date.now();
+  const windowMs = 60_000;
+  const maxReqs = 30;
+  const bucket = waPublicBuckets.get(key);
+  if (!bucket || now >= bucket.resetAt) {
+    waPublicBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    next();
+    return;
+  }
+  if (bucket.count >= maxReqs) {
+    res.setHeader('Retry-After', String(Math.ceil((bucket.resetAt - now) / 1000)));
+    res.status(429).json({ error: 'Rate limit exceeded. Maximum 30 OTP API requests per minute per IP.' });
+    return;
+  }
+  bucket.count += 1;
+  next();
 }
 
 // Per-user isolated rooms
@@ -1834,6 +2427,275 @@ app.get('/api/apk/project.zip', requireFirebaseAuth, (req: AuthenticatedRequest,
   res.setHeader('Content-Disposition', 'attachment; filename="dialbridge-android-companion.zip"');
   res.setHeader('Content-Length', String(zipBuffer.length));
   res.send(zipBuffer);
+});
+
+// ---------- WhatsApp OTP Dashboard Routes (Firebase Auth required) ----------
+
+app.get('/api/wa-otp/overview', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+  const room = req.room!;
+  const cfg = getWaProviderStatus();
+  res.json({
+    ok: true,
+    provider: cfg.provider,
+    metaConfigured: cfg.metaConfigured,
+    templateName: cfg.templateName,
+    templateLang: cfg.templateLang,
+    defaultTemplate: DEFAULT_WA_OTP_TEMPLATE,
+    settings: {
+      cooldownSeconds: WA_OTP_COOLDOWN_SEC,
+      maxAttempts: WA_OTP_MAX_ATTEMPTS,
+    },
+    apps: room.waOtpApps.map(serializeWaOtpApp),
+    logs: room.waOtpLogs,
+  });
+});
+
+app.post('/api/wa-otp/apps', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+  const room = req.room!;
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const name = typeof body.name === 'string' ? body.name.trim().slice(0, 60) : '';
+  if (!name) {
+    res.status(400).json({ error: 'App name is required.' });
+    return;
+  }
+  if (room.waOtpApps.length >= 20) {
+    res.status(400).json({ error: 'Maximum of 20 WhatsApp OTP apps per workspace.' });
+    return;
+  }
+
+  const rawSlug = typeof body.slug === 'string' && body.slug.trim() ? body.slug : name;
+  const slug = slugifyWaApp(rawSlug);
+  if (!slug || slug.length < 2) {
+    res.status(400).json({ error: 'Enter a valid app slug (letters, numbers, hyphens).' });
+    return;
+  }
+  if (room.waOtpApps.some((a) => a.slug === slug)) {
+    res.status(409).json({ error: `App slug "${slug}" already exists.` });
+    return;
+  }
+
+  const rawLen = Number(body.otpLength);
+  const otpLength: 4 | 6 | 8 = rawLen === 4 || rawLen === 8 ? rawLen : 6;
+  const rawStyle = typeof body.otpStyle === 'string' ? body.otpStyle : 'spaced_grouped';
+  const otpStyle: WaOtpStyle =
+    rawStyle === 'plain' || rawStyle === 'spaced' || rawStyle === 'spaced_grouped'
+      ? rawStyle
+      : 'spaced_grouped';
+  const ttlRaw = Number(body.ttlSeconds);
+  const ttlSeconds = Number.isFinite(ttlRaw) ? Math.max(60, Math.min(1800, Math.round(ttlRaw))) : 300;
+  const template =
+    typeof body.template === 'string' && body.template.trim()
+      ? body.template.trim().slice(0, 1000)
+      : DEFAULT_WA_OTP_TEMPLATE;
+
+  const appItem: WaOtpApp = {
+    id: makeId('waapp'),
+    name,
+    slug,
+    template,
+    otpLength,
+    otpStyle,
+    boldOtp: body.boldOtp !== false,
+    ttlSeconds,
+    spintaxEnabled: Boolean(body.spintaxEnabled),
+    apiKeys: [],
+    createdAt: new Date().toISOString(),
+    stats: { sent: 0, verified: 0, failed: 0 },
+  };
+
+  const initialKey = createWaOtpKey(appItem, 'Initial key');
+  room.waOtpApps.unshift(appItem);
+
+  res.status(201).json({
+    ok: true,
+    app: serializeWaOtpApp(appItem),
+    rawKey: initialKey.rawKey,
+  });
+});
+
+app.put('/api/wa-otp/apps/:id', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+  const room = req.room!;
+  const appItem = room.waOtpApps.find((a) => a.id === req.params.id);
+  if (!appItem) {
+    res.status(404).json({ error: 'App not found.' });
+    return;
+  }
+
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  if (typeof body.name === 'string' && body.name.trim()) {
+    appItem.name = body.name.trim().slice(0, 60);
+  }
+  if (typeof body.template === 'string' && body.template.trim()) {
+    appItem.template = body.template.trim().slice(0, 1000);
+  }
+  if (body.otpLength !== undefined) {
+    const len = Number(body.otpLength);
+    if (len === 4 || len === 6 || len === 8) appItem.otpLength = len;
+  }
+  if (
+    body.otpStyle === 'plain' ||
+    body.otpStyle === 'spaced' ||
+    body.otpStyle === 'spaced_grouped'
+  ) {
+    appItem.otpStyle = body.otpStyle;
+  }
+  if (typeof body.boldOtp === 'boolean') {
+    appItem.boldOtp = body.boldOtp;
+  }
+  if (typeof body.spintaxEnabled === 'boolean') {
+    appItem.spintaxEnabled = body.spintaxEnabled;
+  }
+  if (body.ttlSeconds !== undefined) {
+    const ttl = Number(body.ttlSeconds);
+    if (Number.isFinite(ttl)) {
+      appItem.ttlSeconds = Math.max(60, Math.min(1800, Math.round(ttl)));
+    }
+  }
+
+  res.json({ ok: true, app: serializeWaOtpApp(appItem) });
+});
+
+app.delete('/api/wa-otp/apps/:id', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+  const room = req.room!;
+  const idx = room.waOtpApps.findIndex((a) => a.id === req.params.id);
+  if (idx === -1) {
+    res.status(404).json({ error: 'App not found.' });
+    return;
+  }
+  const [removed] = room.waOtpApps.splice(idx, 1);
+  for (const key of Array.from(room.waOtpChallenges.keys())) {
+    if (key.startsWith(`${removed.id}:`)) room.waOtpChallenges.delete(key);
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/wa-otp/apps/:id/keys', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+  const room = req.room!;
+  const appItem = room.waOtpApps.find((a) => a.id === req.params.id);
+  if (!appItem) {
+    res.status(404).json({ error: 'App not found.' });
+    return;
+  }
+  const label = typeof req.body?.label === 'string' ? req.body.label : 'API key';
+  const created = createWaOtpKey(appItem, label);
+  res.status(201).json({
+    ok: true,
+    rawKey: created.rawKey,
+    key: created.summary,
+    app: serializeWaOtpApp(appItem),
+  });
+});
+
+app.delete(
+  '/api/wa-otp/apps/:id/keys/:keyId',
+  requireFirebaseAuth,
+  (req: AuthenticatedRequest, res) => {
+    const room = req.room!;
+    const appItem = room.waOtpApps.find((a) => a.id === req.params.id);
+    if (!appItem) {
+      res.status(404).json({ error: 'App not found.' });
+      return;
+    }
+    const before = appItem.apiKeys.length;
+    appItem.apiKeys = appItem.apiKeys.filter((k) => k.id !== req.params.keyId);
+    if (appItem.apiKeys.length === before) {
+      res.status(404).json({ error: 'API key not found.' });
+      return;
+    }
+    res.json({ ok: true, app: serializeWaOtpApp(appItem) });
+  },
+);
+
+app.post('/api/wa-otp/test/send', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+  const room = req.room!;
+  const { appId, phone } = (req.body ?? {}) as { appId?: string; phone?: string };
+  const appItem = room.waOtpApps.find((a) => a.id === appId);
+  if (!appItem) {
+    res.status(404).json({ error: 'Select a valid WhatsApp OTP app.' });
+    return;
+  }
+  const result = await issueAndSendWaOtp(room, appItem, phone, { allowSandboxEcho: true });
+  if (!result.ok) {
+    if (result.retryAfter) res.setHeader('Retry-After', String(result.retryAfter));
+    res.status(result.status).json({ ok: false, error: result.error, retryAfter: result.retryAfter });
+    return;
+  }
+  res.json(result);
+});
+
+app.post('/api/wa-otp/test/verify', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+  const room = req.room!;
+  const { appId, phone, otp } = (req.body ?? {}) as {
+    appId?: string;
+    phone?: string;
+    otp?: string;
+  };
+  const appItem = room.waOtpApps.find((a) => a.id === appId);
+  if (!appItem) {
+    res.status(404).json({ error: 'Select a valid WhatsApp OTP app.' });
+    return;
+  }
+  const result = verifyWaOtpChallenge(room, appItem, phone, otp);
+  if (!result.ok) {
+    res.status(result.status).json({ ok: false, error: result.error, attemptsLeft: result.attemptsLeft });
+    return;
+  }
+  res.json({ ok: true, verified: true, phone: result.phone });
+});
+
+// ---------- Public App-Scoped WhatsApp OTP REST API (wa_live_* API key required) ----------
+
+app.post('/api/v1/apps/:slug/send-otp', rateLimitWaOtpPublic, async (req, res) => {
+  const slug = String(req.params.slug || '').trim().toLowerCase();
+  const apiKey = extractWaApiKeyFromReq(req);
+  if (!apiKey) {
+    res.status(401).json({ error: 'Missing API key. Pass x-api-key or Authorization: Bearer <wa_live_key>.' });
+    return;
+  }
+  const matched = findWaAppBySlugAndKey(slug, apiKey);
+  if (!matched) {
+    res.status(401).json({ error: 'Invalid API key or app slug.' });
+    return;
+  }
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const rawPhone = body.phone ?? body.number ?? body.to;
+  const result = await issueAndSendWaOtp(matched.room, matched.app, rawPhone, {
+    allowSandboxEcho: false,
+  });
+  if (!result.ok) {
+    if (result.retryAfter) res.setHeader('Retry-After', String(result.retryAfter));
+    res.status(result.status).json({ ok: false, error: result.error, retryAfter: result.retryAfter });
+    return;
+  }
+  res.json({
+    ok: true,
+    phone: result.phone,
+    expiresIn: result.expiresIn,
+    provider: result.provider,
+    messageId: result.messageId,
+  });
+});
+
+app.post('/api/v1/apps/:slug/verify-otp', rateLimitWaOtpPublic, (req, res) => {
+  const slug = String(req.params.slug || '').trim().toLowerCase();
+  const apiKey = extractWaApiKeyFromReq(req);
+  if (!apiKey) {
+    res.status(401).json({ error: 'Missing API key. Pass x-api-key or Authorization: Bearer <wa_live_key>.' });
+    return;
+  }
+  const matched = findWaAppBySlugAndKey(slug, apiKey);
+  if (!matched) {
+    res.status(401).json({ error: 'Invalid API key or app slug.' });
+    return;
+  }
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const rawPhone = body.phone ?? body.number ?? body.to;
+  const result = verifyWaOtpChallenge(matched.room, matched.app, rawPhone, body.otp ?? body.code);
+  if (!result.ok) {
+    res.status(result.status).json({ ok: false, error: result.error, attemptsLeft: result.attemptsLeft });
+    return;
+  }
+  res.json({ ok: true, verified: true, phone: result.phone });
 });
 
 app.use('/api', (_req, res) => {

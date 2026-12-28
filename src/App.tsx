@@ -18,6 +18,7 @@ import { CallLogView } from './components/views/CallLogView';
 import { CallQueueView } from './components/views/CallQueueView';
 import { DialerView } from './components/views/DialerView';
 import { SmsView } from './components/views/SmsView';
+import { WhatsAppOtpView } from './components/views/WhatsAppOtpView';
 import {
   addDndToFirestore,
   auth,
@@ -47,6 +48,10 @@ const PAGE_META: Record<NavSection, { title: string; subtitle: string }> = {
   sms: {
     title: 'SMS Gateway',
     subtitle: 'Send single or bulk SMS (up to 100 numbers per batch) through SIM 1 or SIM 2.',
+  },
+  'wa-otp': {
+    title: 'WhatsApp OTP',
+    subtitle: 'Multi-app OTP API, live message templates, test console, and verification logs.',
   },
   'call-log': {
     title: 'Call Log',
@@ -564,6 +569,7 @@ export default function App() {
                   onOpenPairModal={() => setPairModalOpen(true)}
                 />
               )}
+              {active === 'wa-otp' && <WhatsAppOtpView authFetch={authFetch} />}
               {active === 'call-log' && <CallLogView callsLog={roomState.callsLog} />}
               {active === 'api' && (
                 <ApiWebhooksView

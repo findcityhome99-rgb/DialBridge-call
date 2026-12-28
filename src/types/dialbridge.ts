@@ -3,6 +3,7 @@ export type NavSection =
   | 'queue'
   | 'ai-agent'
   | 'sms'
+  | 'wa-otp'
   | 'call-log'
   | 'api'
   | 'apk'
@@ -113,3 +114,60 @@ export interface RoomState {
   webhookDeliveries: WebhookDelivery[];
   rateLimitPerMinute: number;
 }
+
+export type WaOtpStyle = 'plain' | 'spaced' | 'spaced_grouped';
+
+export interface WaOtpKeySummary {
+  id: string;
+  label: string;
+  prefix: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+export interface WaOtpApp {
+  id: string;
+  name: string;
+  slug: string;
+  template: string;
+  otpLength: 4 | 6 | 8;
+  otpStyle: WaOtpStyle;
+  boldOtp: boolean;
+  ttlSeconds: number;
+  spintaxEnabled: boolean;
+  apiKeys: WaOtpKeySummary[];
+  createdAt: string;
+  stats: {
+    sent: number;
+    verified: number;
+    failed: number;
+  };
+}
+
+export interface WaOtpLogRecord {
+  id: string;
+  appId: string;
+  appName: string;
+  phone: string;
+  event: 'otp_sent' | 'otp_verified' | 'otp_failed' | 'otp_expired' | 'cooldown_hit' | 'send_error';
+  status: 'ok' | 'warn' | 'error';
+  provider: 'meta' | 'sandbox';
+  detail: string;
+  timestamp: string;
+}
+
+export interface WaOtpOverview {
+  ok: boolean;
+  provider: 'meta' | 'sandbox';
+  metaConfigured: boolean;
+  templateName: string;
+  templateLang: string;
+  defaultTemplate: string;
+  settings: {
+    cooldownSeconds: number;
+    maxAttempts: number;
+  };
+  apps: WaOtpApp[];
+  logs: WaOtpLogRecord[];
+}
+
