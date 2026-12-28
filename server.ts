@@ -132,6 +132,20 @@ interface WebhookDelivery {
   timestamp: string;
 }
 
+interface DeviceCommand {
+  id: string;
+  type: 'call.place' | 'call.answer' | 'call.end' | 'sms.send';
+  action: 'CALL' | 'ANSWER' | 'END_CALL' | 'SEND_SMS';
+  command: 'PLACE_CALL' | 'ANSWER_CALL' | 'END_CALL' | 'SEND_SMS';
+  callId?: string;
+  smsId?: string;
+  number?: string;
+  name?: string;
+  message?: string;
+  simSlot: 1 | 2;
+  createdAt: string;
+}
+
 interface RoomState {
   ownerUid: string;
   roomId: string;
@@ -139,6 +153,7 @@ interface RoomState {
   pairingCode: string;
   pairedDevice: PairedDevice | null;
   activeCall: ActiveCall | null;
+  pendingCommands: DeviceCommand[];
   callsLog: CallLogRecord[];
   smsLog: SmsLogRecord[];
   dndList: string[];
@@ -241,6 +256,7 @@ function createRoomForUser(ownerUid: string): RoomState {
     pairingCode: generatePairingCode(),
     pairedDevice: null,
     activeCall: null,
+    pendingCommands: [],
     callsLog: [
       {
         id: makeId('call'),
@@ -324,6 +340,7 @@ function getClientSafeState(room: RoomState) {
     pairingCode: room.pairingCode,
     pairedDevice: room.pairedDevice,
     activeCall: room.activeCall,
+    pendingCommandsCount: room.pendingCommands.length,
     callsLog: room.callsLog,
     smsLog: room.smsLog,
     dndList: room.dndList,
@@ -338,6 +355,68 @@ function getClientSafeState(room: RoomState) {
     webhookDeliveries: room.webhookDeliveries,
     rateLimitPerMinute: room.rateLimitPerMinute,
   };
+}
+
+const COMMAND_TTL_MS = 5 * 60_000;
+const STALE_CALL_MS = 15 * 60_000;
+
+function pruneExpiredCommands(room: RoomState): void {
+  const cutoff = Date.now() - COMMAND_TTL_MS;
+  room.pendingCommands = room.pendingCommands.filter(
+    (cmd) => new Date(cmd.createdAt).getTime() >= cutoff,
+  );
+}
+
+function enqueueDeviceCommand(
+  room: RoomState,
+  input: Omit<DeviceCommand, 'id' | 'createdAt'>,
+): DeviceCommand {
+  pruneExpiredCommands(room);
+  const cmd: DeviceCommand = {
+    id: makeId('cmd'),
+    ...input,
+    createdAt: new Date().toISOString(),
+  };
+  room.pendingCommands.push(cmd);
+  if (room.pendingCommands.length > 100) {
+    room.pendingCommands = room.pendingCommands.slice(-100);
+  }
+  return cmd;
+}
+
+function drainDeviceCommands(room: RoomState, peek = false): DeviceCommand[] {
+  pruneExpiredCommands(room);
+  if (peek) {
+    return [...room.pendingCommands];
+  }
+  const batch = room.pendingCommands;
+  room.pendingCommands = [];
+  return batch;
+}
+
+function parseSimSlot(value: unknown, fallback: 1 | 2 = 1): 1 | 2 | null {
+  if (value === undefined || value === null || value === '') return fallback;
+  const num = Number(value);
+  if (num === 1 || num === 2) return num;
+  return null;
+}
+
+function pickPhoneNumber(body: Record<string, unknown>): string {
+  for (const key of ['number', 'phone', 'to', 'phoneNumber', 'phone_number']) {
+    const val = body[key];
+    if (typeof val === 'string' && val.trim()) {
+      return normalizePhone(val);
+    }
+  }
+  return '';
+}
+
+function releaseStaleActiveCall(room: RoomState, force = false): void {
+  if (!room.activeCall) return;
+  const startedMs = new Date(room.activeCall.startedAt).getTime();
+  if (force || Date.now() - startedMs > STALE_CALL_MS) {
+    finalizeActiveCall(room, 'completed');
+  }
 }
 
 function broadcastRoom(room: RoomState): void {
@@ -747,31 +826,43 @@ function handleDeviceHeartbeat(req: AuthenticatedRequest, res: Response): void {
     if (devName) room.pairedDevice.name = devName;
     broadcastRoom(room);
   }
+  pruneExpiredCommands(room);
+  const shouldDrain = body.poll === true;
+  const commands = shouldDrain ? drainDeviceCommands(room, false) : undefined;
   res.json({
     ok: true,
     status: 'online',
     roomId: room.roomId,
     activeCall: room.activeCall,
+    pendingCommandsCount: room.pendingCommands.length,
+    ...(shouldDrain ? { commands } : {}),
   });
 }
 
 function handleDeviceCommands(req: AuthenticatedRequest, res: Response): void {
   const room = req.room!;
+  const peek = req.query.peek === '1' || req.query.peek === 'true';
+  const commands = drainDeviceCommands(room, peek);
   res.json({
     ok: true,
     roomId: room.roomId,
-    commands: [],
+    commands,
     activeCall: room.activeCall,
   });
+}
+
+function handleDeviceAck(req: AuthenticatedRequest, res: Response): void {
+  const room = req.room!;
+  res.json({ ok: true, roomId: room.roomId, pendingCommandsCount: room.pendingCommands.length });
 }
 
 function handleDeviceEvents(req: AuthenticatedRequest, res: Response): void {
   const room = req.room!;
   const body = (req.body ?? {}) as Record<string, unknown>;
-  const eventType = pickString(body, ['event', 'type'], 40);
+  const eventType = pickString(body, ['event', 'type', 'status'], 40).toLowerCase();
   const numberRaw = pickString(body, ['number', 'from', 'phoneNumber'], 24);
   const cleanNumber = normalizePhone(numberRaw);
-  const simSlot = isValidSimSlot(body.simSlot) ? body.simSlot : 1;
+  const simSlot = parseSimSlot(body.simSlot, 1) ?? 1;
 
   if (eventType === 'sms.received' && cleanNumber) {
     const message = pickString(body, ['message', 'body', 'text'], 1000);
@@ -792,8 +883,46 @@ function handleDeviceEvents(req: AuthenticatedRequest, res: Response): void {
       broadcastRoom(room);
       void dispatchWebhook(room, 'sms.received', { ...record });
     }
-  } else if (eventType === 'call.ended' && room.activeCall) {
-    finalizeActiveCall(room, 'completed');
+  } else if (
+    eventType === 'call.ended' ||
+    eventType === 'call.completed' ||
+    eventType === 'call.failed' ||
+    eventType === 'call.rejected'
+  ) {
+    if (room.activeCall) {
+      const finalStatus = eventType === 'call.rejected' ? 'rejected' : 'completed';
+      finalizeActiveCall(room, finalStatus);
+    }
+  } else if (eventType === 'call.answered' && room.activeCall) {
+    room.activeCall.state = 'active';
+    room.activeCall.answeredAt = room.activeCall.answeredAt ?? new Date().toISOString();
+    broadcastRoom(room);
+  } else if ((eventType === 'call.started' || eventType === 'call.ringing') && cleanNumber && !room.activeCall) {
+    const nowIso = new Date().toISOString();
+    room.activeCall = {
+      id: makeId('call'),
+      number: cleanNumber,
+      name: pickString(body, ['name'], 60) || cleanNumber,
+      direction: eventType === 'call.ringing' ? 'incoming' : 'outgoing',
+      simSlot,
+      state: eventType === 'call.ringing' ? 'ringing' : 'active',
+      startedAt: nowIso,
+      answeredAt: eventType === 'call.ringing' ? null : nowIso,
+      muted: false,
+      speaker: false,
+      source: 'dialer',
+    };
+    broadcastRoom(room);
+    void dispatchWebhook(room, 'call.started', { ...room.activeCall });
+  } else if (eventType === 'dtmf.pressed') {
+    const key = pickString(body, ['dtmfKey', 'digit', 'key'], 2);
+    if (key) {
+      void dispatchWebhook(room, 'dtmf.pressed', {
+        callId: room.activeCall?.id ?? null,
+        number: cleanNumber || room.activeCall?.number || '',
+        dtmfKey: key,
+      });
+    }
   }
 
   res.json({ ok: true, received: true });
@@ -807,18 +936,26 @@ app.get('/api/device/commands', requireApiKey, rateLimitV1, handleDeviceCommands
 app.get('/v1/api/device/commands', requireApiKey, rateLimitV1, handleDeviceCommands);
 app.post('/api/device/events', requireApiKey, rateLimitV1, handleDeviceEvents);
 app.post('/v1/api/device/events', requireApiKey, rateLimitV1, handleDeviceEvents);
+app.get('/api/device/poll', requireApiKey, rateLimitV1, handleDeviceCommands);
+app.get('/v1/api/device/poll', requireApiKey, rateLimitV1, handleDeviceCommands);
+app.post('/api/device/ack', requireApiKey, rateLimitV1, handleDeviceAck);
+app.post('/v1/api/device/ack', requireApiKey, rateLimitV1, handleDeviceAck);
 
 // ---------- External REST API (/api/v1/*, room API-key authenticated) ----------
 
 app.post('/api/v1/calls', requireApiKey, rateLimitV1, (req: AuthenticatedRequest, res) => {
   const room = req.room!;
-  const { number, simSlot = 1, name = 'API Dial' } = req.body ?? {};
-  const cleanNumber = typeof number === 'string' ? normalizePhone(number) : '';
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const cleanNumber = pickPhoneNumber(body);
+  const simSlot = parseSimSlot(body.simSlot ?? body.sim_slot ?? body.sim, 1);
+  const rawName = typeof body.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 60) : 'API Call';
+  const force = body.force === true;
+
   if (!cleanNumber) {
-    res.status(400).json({ error: 'Provide a valid phone number in `number`.' });
+    res.status(400).json({ error: 'Provide a valid phone number in `number` (7–15 digits).' });
     return;
   }
-  if (!isValidSimSlot(simSlot)) {
+  if (!simSlot) {
     res.status(400).json({ error: '`simSlot` must be 1 or 2.' });
     return;
   }
@@ -830,8 +967,12 @@ app.post('/api/v1/calls', requireApiKey, rateLimitV1, (req: AuthenticatedRequest
     res.status(403).json({ error: 'Number is on the room DND suppression list.' });
     return;
   }
+
+  releaseStaleActiveCall(room, force);
   if (room.activeCall) {
-    res.status(409).json({ error: 'Line busy: another call is currently active.' });
+    res.status(409).json({
+      error: 'Line busy: another call is currently active. Call POST /api/v1/calls/end or pass {"force":true}.',
+    });
     return;
   }
 
@@ -839,7 +980,7 @@ app.post('/api/v1/calls', requireApiKey, rateLimitV1, (req: AuthenticatedRequest
   room.activeCall = {
     id: makeId('call'),
     number: cleanNumber,
-    name: typeof name === 'string' && name.trim() ? name.trim().slice(0, 60) : 'API Call',
+    name: rawName,
     direction: 'outgoing',
     simSlot,
     state: 'active',
@@ -849,9 +990,23 @@ app.post('/api/v1/calls', requireApiKey, rateLimitV1, (req: AuthenticatedRequest
     speaker: false,
     source: 'api',
   };
+  const cmd = enqueueDeviceCommand(room, {
+    type: 'call.place',
+    action: 'CALL',
+    command: 'PLACE_CALL',
+    callId: room.activeCall.id,
+    number: cleanNumber,
+    name: rawName,
+    simSlot,
+  });
   broadcastRoom(room);
   void dispatchWebhook(room, 'call.started', { ...room.activeCall });
-  res.status(201).json({ ok: true, call: room.activeCall });
+  res.status(201).json({
+    ok: true,
+    queuedToDevice: true,
+    commandId: cmd.id,
+    call: room.activeCall,
+  });
 });
 
 app.post('/api/v1/calls/answer', requireApiKey, rateLimitV1, (req: AuthenticatedRequest, res) => {
@@ -862,8 +1017,16 @@ app.post('/api/v1/calls/answer', requireApiKey, rateLimitV1, (req: Authenticated
   }
   room.activeCall.state = 'active';
   room.activeCall.answeredAt = new Date().toISOString();
+  const cmd = enqueueDeviceCommand(room, {
+    type: 'call.answer',
+    action: 'ANSWER',
+    command: 'ANSWER_CALL',
+    callId: room.activeCall.id,
+    number: room.activeCall.number,
+    simSlot: room.activeCall.simSlot,
+  });
   broadcastRoom(room);
-  res.json({ ok: true, call: room.activeCall });
+  res.json({ ok: true, queuedToDevice: true, commandId: cmd.id, call: room.activeCall });
 });
 
 app.post('/api/v1/calls/end', requireApiKey, rateLimitV1, (req: AuthenticatedRequest, res) => {
@@ -872,13 +1035,24 @@ app.post('/api/v1/calls/end', requireApiKey, rateLimitV1, (req: AuthenticatedReq
     res.status(404).json({ error: 'No active call to end.' });
     return;
   }
+  const active = room.activeCall;
+  const cmd = enqueueDeviceCommand(room, {
+    type: 'call.end',
+    action: 'END_CALL',
+    command: 'END_CALL',
+    callId: active.id,
+    number: active.number,
+    simSlot: active.simSlot,
+  });
   const record = finalizeActiveCall(room, 'completed');
-  res.json({ ok: true, call: record });
+  res.json({ ok: true, queuedToDevice: true, commandId: cmd.id, call: record });
 });
 
 app.post('/api/v1/sms', requireApiKey, rateLimitV1, (req: AuthenticatedRequest, res) => {
   const room = req.room!;
-  const { number, numbers, message, simSlot = 1 } = req.body ?? {};
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const { number, numbers, message } = body;
+  const simSlot = parseSimSlot(body.simSlot ?? body.sim_slot ?? body.sim, 1);
   const list: string[] = Array.isArray(numbers)
     ? numbers.map(String)
     : typeof number === 'string'
@@ -897,7 +1071,7 @@ app.post('/api/v1/sms', requireApiKey, rateLimitV1, (req: AuthenticatedRequest, 
     res.status(400).json({ error: 'Provide non-empty `message` string.' });
     return;
   }
-  if (!isValidSimSlot(simSlot)) {
+  if (!simSlot) {
     res.status(400).json({ error: '`simSlot` must be 1 or 2.' });
     return;
   }
@@ -911,17 +1085,29 @@ app.post('/api/v1/sms', requireApiKey, rateLimitV1, (req: AuthenticatedRequest, 
     const cleanNum = normalizePhone(raw);
     if (!cleanNum) continue;
     const isDnd = room.dndList.includes(cleanNum);
+    const trimmedMessage = message.trim().slice(0, 640);
     const rec: SmsLogRecord = {
       id: makeId('sms'),
       number: cleanNum,
       name: cleanNum,
       direction: 'outgoing',
       simSlot,
-      message: message.trim().slice(0, 640),
+      message: trimmedMessage,
       source: 'api',
-      status: isDnd ? 'dnd-skipped' : 'delivered',
+      status: isDnd ? 'dnd-skipped' : 'sent',
       timestamp: new Date().toISOString(),
     };
+    if (!isDnd) {
+      enqueueDeviceCommand(room, {
+        type: 'sms.send',
+        action: 'SEND_SMS',
+        command: 'SEND_SMS',
+        smsId: rec.id,
+        number: cleanNum,
+        message: trimmedMessage,
+        simSlot,
+      });
+    }
     room.smsLog.unshift(rec);
     results.push(rec);
   }
@@ -1057,16 +1243,18 @@ app.post('/api/dialer/call', requireFirebaseAuth, (req: AuthenticatedRequest, re
     res.status(409).json({ error: 'No Android phone paired yet. Click "Pair Android APK" first.' });
     return;
   }
+  releaseStaleActiveCall(room, false);
   if (room.activeCall) {
     res.status(409).json({ error: 'Another call is already active on the paired line.' });
     return;
   }
 
   const nowIso = new Date().toISOString();
+  const callName = typeof name === 'string' && name.trim() ? name.trim().slice(0, 60) : 'Direct Dial';
   room.activeCall = {
     id: makeId('call'),
     number: cleanNumber,
-    name: typeof name === 'string' && name.trim() ? name.trim().slice(0, 60) : 'Direct Dial',
+    name: callName,
     direction: 'outgoing',
     simSlot,
     state: 'active',
@@ -1076,9 +1264,18 @@ app.post('/api/dialer/call', requireFirebaseAuth, (req: AuthenticatedRequest, re
     speaker: false,
     source: 'dialer',
   };
+  const cmd = enqueueDeviceCommand(room, {
+    type: 'call.place',
+    action: 'CALL',
+    command: 'PLACE_CALL',
+    callId: room.activeCall.id,
+    number: cleanNumber,
+    name: callName,
+    simSlot,
+  });
   broadcastRoom(room);
   void dispatchWebhook(room, 'call.started', { ...room.activeCall });
-  res.json({ ok: true, call: room.activeCall });
+  res.json({ ok: true, queuedToDevice: true, commandId: cmd.id, call: room.activeCall });
 });
 
 app.post('/api/dialer/simulate-incoming', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
@@ -1120,6 +1317,14 @@ app.post('/api/dialer/answer', requireFirebaseAuth, (req: AuthenticatedRequest, 
   }
   room.activeCall.state = 'active';
   room.activeCall.answeredAt = new Date().toISOString();
+  enqueueDeviceCommand(room, {
+    type: 'call.answer',
+    action: 'ANSWER',
+    command: 'ANSWER_CALL',
+    callId: room.activeCall.id,
+    number: room.activeCall.number,
+    simSlot: room.activeCall.simSlot,
+  });
   broadcastRoom(room);
   res.json({ ok: true, call: room.activeCall });
 });
@@ -1130,7 +1335,16 @@ app.post('/api/dialer/end', requireFirebaseAuth, (req: AuthenticatedRequest, res
     res.status(404).json({ error: 'No active call to end.' });
     return;
   }
-  const status = req.body?.status === 'rejected' || room.activeCall.state === 'ringing' ? 'rejected' : 'completed';
+  const active = room.activeCall;
+  enqueueDeviceCommand(room, {
+    type: 'call.end',
+    action: 'END_CALL',
+    command: 'END_CALL',
+    callId: active.id,
+    number: active.number,
+    simSlot: active.simSlot,
+  });
+  const status = req.body?.status === 'rejected' || active.state === 'ringing' ? 'rejected' : 'completed';
   const record = finalizeActiveCall(room, status);
   res.json({ ok: true, record });
 });
@@ -1187,9 +1401,20 @@ app.post('/api/sms/send', requireFirebaseAuth, (req: AuthenticatedRequest, res) 
       simSlot,
       message: personalized,
       source: source === 'ivr-followup' ? 'ivr-followup' : 'sms-panel',
-      status: isDnd ? 'dnd-skipped' : 'delivered',
+      status: isDnd ? 'dnd-skipped' : 'sent',
       timestamp: new Date().toISOString(),
     };
+    if (!isDnd) {
+      enqueueDeviceCommand(room, {
+        type: 'sms.send',
+        action: 'SEND_SMS',
+        command: 'SEND_SMS',
+        smsId: rec.id,
+        number: cleanNum,
+        message: personalized,
+        simSlot,
+      });
+    }
     room.smsLog.unshift(rec);
     created.push(rec);
   }

@@ -15,8 +15,11 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 class BridgeService : Service() {
@@ -48,24 +51,32 @@ class BridgeService : Service() {
     private fun startSyncLoop() {
         scope.launch {
             while (isActive) {
-                val baseUrl = BridgeConfig.getServerUrl(this@BridgeService)
+                val baseUrl = BridgeConfig.getServerUrl(this@BridgeService).trimEnd('/')
                 val apiKey = BridgeConfig.getApiKey(this@BridgeService)
 
                 if (baseUrl.startsWith("https://") && apiKey.isNotBlank()) {
                     try {
                         val request = Request.Builder()
-                            .url("$baseUrl/api/v1/logs")
+                            .url("$baseUrl/api/device/commands")
                             .header("Authorization", "Bearer $apiKey")
                             .get()
                             .build()
 
                         client.newCall(request).execute().use { response ->
-                            val statusText = if (response.isSuccessful) {
-                                "Connected to room rm_dialbridge"
+                            if (response.isSuccessful) {
+                                val bodyStr = response.body?.string().orEmpty()
+                                val json = JSONObject(bodyStr.ifBlank { "{}" })
+                                val commands = json.optJSONArray("commands")
+                                if (commands != null && commands.length() > 0) {
+                                    for (i in 0 until commands.length()) {
+                                        val cmd = commands.optJSONObject(i) ?: continue
+                                        executeCommand(baseUrl, apiKey, cmd)
+                                    }
+                                }
+                                updateNotification("Connected to room rm_dialbridge")
                             } else {
-                                "Auth check HTTP ${response.code}"
+                                updateNotification("Auth check HTTP ${response.code}")
                             }
-                            updateNotification(statusText)
                         }
                     } catch (_: Exception) {
                         updateNotification("Reconnecting to DialBridge...")
@@ -74,8 +85,56 @@ class BridgeService : Service() {
                     updateNotification("Add HTTPS URL and API key in app")
                 }
 
-                delay(15_000L)
+                delay(3_000L)
             }
+        }
+    }
+
+    private fun executeCommand(baseUrl: String, apiKey: String, cmd: JSONObject) {
+        val type = cmd.optString("type").lowercase()
+        val action = cmd.optString("command").ifBlank { cmd.optString("action") }.uppercase()
+        val simSlot = cmd.optInt("simSlot", BridgeConfig.getDefaultSimSlot(this)).coerceIn(1, 2)
+        val number = cmd.optString("number")
+        val message = cmd.optString("message")
+
+        when {
+            type == "call.place" || action == "PLACE_CALL" || action == "CALL" -> {
+                if (number.isNotBlank()) {
+                    val ok = SimHelper.placeCall(this, number, simSlot)
+                    reportEvent(baseUrl, apiKey, if (ok) "call.started" else "call.failed", number, simSlot)
+                }
+            }
+            type == "call.answer" || action == "ANSWER_CALL" || action == "ANSWER" -> {
+                val ok = SimHelper.answerCall(this)
+                if (ok) reportEvent(baseUrl, apiKey, "call.answered", number, simSlot)
+            }
+            type == "call.end" || action == "END_CALL" -> {
+                SimHelper.endCall(this)
+                reportEvent(baseUrl, apiKey, "call.ended", number, simSlot)
+            }
+            type == "sms.send" || action == "SEND_SMS" -> {
+                if (number.isNotBlank() && message.isNotBlank()) {
+                    SimHelper.sendSms(this, number, message, simSlot)
+                }
+            }
+        }
+    }
+
+    private fun reportEvent(baseUrl: String, apiKey: String, event: String, number: String, simSlot: Int) {
+        try {
+            val payload = JSONObject()
+                .put("event", event)
+                .put("number", number)
+                .put("simSlot", simSlot)
+                .toString()
+            val req = Request.Builder()
+                .url("$baseUrl/api/device/events")
+                .header("Authorization", "Bearer $apiKey")
+                .post(payload.toRequestBody("application/json".toMediaType()))
+                .build()
+            client.newCall(req).execute().close()
+        } catch (_: Exception) {
+            // Best-effort event report
         }
     }
 

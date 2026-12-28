@@ -458,24 +458,52 @@ class BridgeService : Service() {
     private fun startSyncLoop() {
         scope.launch {
             while (isActive) {
-                val baseUrl = BridgeConfig.getServerUrl(this@BridgeService)
+                val baseUrl = BridgeConfig.getServerUrl(this@BridgeService).trimEnd('/')
                 val apiKey = BridgeConfig.getApiKey(this@BridgeService)
 
                 if (baseUrl.startsWith("https://") && apiKey.isNotBlank()) {
                     try {
                         val request = Request.Builder()
-                            .url("$baseUrl/api/v1/logs")
+                            .url("$baseUrl/api/device/commands")
                             .header("Authorization", "Bearer $apiKey")
                             .get()
                             .build()
 
                         client.newCall(request).execute().use { response ->
-                            val statusText = if (response.isSuccessful) {
-                                "Connected to room ${safeRoomId}"
+                            if (response.isSuccessful) {
+                                val bodyStr = response.body?.string().orEmpty()
+                                val json = org.json.JSONObject(bodyStr.ifBlank { "{}" })
+                                val commands = json.optJSONArray("commands")
+                                if (commands != null) {
+                                    for (i in 0 until commands.length()) {
+                                        val cmd = commands.optJSONObject(i) ?: continue
+                                        val type = cmd.optString("type").lowercase()
+                                        val action = cmd.optString("command").ifBlank { cmd.optString("action") }.uppercase()
+                                        val simSlot = cmd.optInt("simSlot", BridgeConfig.getDefaultSimSlot(this@BridgeService)).coerceIn(1, 2)
+                                        val number = cmd.optString("number")
+                                        val message = cmd.optString("message")
+                                        when {
+                                            type == "call.place" || action == "PLACE_CALL" || action == "CALL" -> {
+                                                if (number.isNotBlank()) SimHelper.placeCall(this@BridgeService, number, simSlot)
+                                            }
+                                            type == "call.answer" || action == "ANSWER_CALL" || action == "ANSWER" -> {
+                                                SimHelper.answerCall(this@BridgeService)
+                                            }
+                                            type == "call.end" || action == "END_CALL" -> {
+                                                SimHelper.endCall(this@BridgeService)
+                                            }
+                                            type == "sms.send" || action == "SEND_SMS" -> {
+                                                if (number.isNotBlank() && message.isNotBlank()) {
+                                                    SimHelper.sendSms(this@BridgeService, number, message, simSlot)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                updateNotification("Connected to room ${safeRoomId}")
                             } else {
-                                "Auth check HTTP \${response.code}"
+                                updateNotification("Auth check HTTP \${response.code}")
                             }
-                            updateNotification(statusText)
                         }
                     } catch (_: Exception) {
                         updateNotification("Reconnecting to DialBridge...")
@@ -484,7 +512,7 @@ class BridgeService : Service() {
                     updateNotification("Add HTTPS URL and API key in app")
                 }
 
-                delay(15_000L)
+                delay(3_000L)
             }
         }
     }
